@@ -69,7 +69,7 @@ enum Message {
     ProxyDelete(usize),
     ProxyFormName(String),
     ProxyFormAddr(String),
-    ProxyFormKindCycled,
+    ProxyFormKindSet(ProxyKind),
     ProxyFormUser(String),
     ProxyFormPass(String),
     ProxyFormSubmit,
@@ -81,7 +81,7 @@ enum Message {
     RuleDelete(usize),
     RuleMove(usize, i32),
     RuleFormName(String),
-    RuleFormActionCycled,
+    RuleFormActionSet(ActionKind),
     RuleFormProxyCycled,
     RuleFormRowKindCycled(usize),
     RuleFormRowValue(usize, String),
@@ -113,13 +113,6 @@ impl ProxyKind {
         match self {
             ProxyKind::Http => "Http",
             ProxyKind::Socks5 => "Socks5",
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            ProxyKind::Http => ProxyKind::Socks5,
-            ProxyKind::Socks5 => ProxyKind::Http,
         }
     }
 
@@ -338,13 +331,6 @@ impl ActionKind {
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            ActionKind::Direct => ActionKind::Reject,
-            ActionKind::Reject => ActionKind::Proxy,
-            ActionKind::Proxy => ActionKind::Direct,
-        }
-    }
 }
 
 /// 新增/编辑规则的表单。
@@ -629,7 +615,7 @@ impl Application for App {
                 Ok(()) => {
                     self.log("WM", "已弹出系统密码框，等待输入密码");
                     self.notice = Some((
-                        "已弹出系统密码框，输入密码后守护进程会自动上线".to_string(),
+                        "已弹出密码框，输完自动上线".to_string(),
                         TextKind::Gold,
                     ));
                 }
@@ -732,9 +718,9 @@ impl Application for App {
                     form.addr = value;
                 }
             }
-            Message::ProxyFormKindCycled => {
+            Message::ProxyFormKindSet(kind) => {
                 if let Some(form) = self.proxy_form.as_mut() {
-                    form.kind = form.kind.next();
+                    form.kind = kind;
                 }
             }
             Message::ProxyFormUser(value) => {
@@ -864,9 +850,9 @@ impl Application for App {
                     form.name = value;
                 }
             }
-            Message::RuleFormActionCycled => {
+            Message::RuleFormActionSet(kind) => {
                 if let Some(form) = self.rule_form.as_mut() {
-                    form.action = form.action.next();
+                    form.action = kind;
                 }
             }
             Message::RuleFormProxyCycled => {
@@ -1075,7 +1061,7 @@ impl Application for App {
                                 self.log("WM", "等了 10 秒仍未上线，可能授权被取消");
                                 self.notice = Some((
                                     format!(
-                                        "等了 10 秒还没上线：可能取消了密码框，也可能启动报错。原因看 {}，手动命令在下面",
+                                        "等了 10 秒还没上线：可能取消了密码框，也可能启动报错。原因看 {}",
                                         daemon_log_path().display()
                                     ),
                                     TextKind::Red,
@@ -1313,9 +1299,6 @@ impl Application for App {
                     .size(p(DEV_TEXT))
                     .style(TextKind::Muted),
                 Space::with_width(Length::Fill),
-                text(format!("内核观测 {} · 中继处理 {}", self.status.observed, self.status.processed))
-                    .size(p(DEV_TEXT))
-                    .style(TextKind::Muted),
             ]
             .align_items(iced::Alignment::Center),
         )
@@ -1444,9 +1427,9 @@ impl App {
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
 
         let hint = if self.start_pending.is_some() {
-            "正在等待系统密码框：输入密码后守护进程几秒内上线".to_string()
+            "等待密码框".to_string()
         } else if self.stop_pending {
-            "正在通知守护进程退出，防火墙规则会一并清理".to_string()
+            "正在停止".to_string()
         } else {
             match (&self.config, running) {
                 (None, _) => "$ routetile-cli gen-config   # 先生成配置文件".to_string(),
@@ -1456,8 +1439,8 @@ impl App {
                 (Some(_), false) if !pkexec_available() => {
                     "这台机器没有 pkexec，弹不出密码框：点 ▤ 把启动命令复制到终端里跑".to_string()
                 }
-                (Some(_), false) => "还没启动：点右上角 ▶ 启动服务（会弹系统密码框）".to_string(),
-                (Some(_), true) => "● 守护进程在线，规则已在内核层生效".to_string(),
+                (Some(_), false) => "还没启动".to_string(),
+                (Some(_), true) => "● 守护进程在线".to_string(),
             }
         };
         body = body.push(container(text(hint).size(p(DEV_TEXT)).style(TextKind::Muted)));
@@ -1474,16 +1457,10 @@ impl App {
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
 
         match scope {
-            InterceptScope::All => {
-                body = body.push(
-                    text("所有程序的网络都过 RouteTile（root 身份的除外），由规则决定走代理还是直连".to_string())
-                        .size(p(DEV_TEXT))
-                        .style(TextKind::Muted),
-                );
-            }
+            InterceptScope::All => {}
             InterceptScope::Cgroup => {
                 let mut group = column![
-                    text("只有下面这个框里加进去的程序被管，别的程序完全不受影响".to_string())
+                    text("只接管下面名单里的程序".to_string())
                         .size(p(DEV_TEXT))
                         .style(TextKind::Muted),
                     Space::with_height(Length::Fixed(p(6.0))),
@@ -1503,18 +1480,19 @@ impl App {
                     ]
                     .align_items(iced::Alignment::Center),
                     Space::with_height(Length::Fixed(p(6.0))),
-                    text(format!("已经在管的程序：{} 个", self.cgroup_procs.len()))
-                        .size(p(DEV_TEXT))
-                        .style(TextKind::Muted),
-                    text(format!("（{} 里的成员才会被接管）", self.cgroup_path()))
-                        .size(p(DEV_TEXT))
-                        .style(TextKind::Muted),
+                    text(format!(
+                        "已经在管：{} 个 · {}",
+                        self.cgroup_procs.len(),
+                        self.cgroup_path()
+                    ))
+                    .size(p(DEV_TEXT))
+                    .style(TextKind::Muted),
                 ];
 
                 if running && self.cgroup_procs.is_empty() {
                     group = group.push(Space::with_height(Length::Fixed(p(4.0))));
                     group = group.push(
-                        text("现在一个都没管：浏览器要写进来才会走代理".to_string())
+                        text("名单是空的：现在什么都没被接管".to_string())
                             .size(p(DEV_TEXT))
                             .style(TextKind::Red),
                     );
@@ -1535,7 +1513,7 @@ impl App {
                 body = body.push(Space::with_height(Length::Fixed(p(8.0))));
 
                 let mut list = column![
-                    text("代理服务器 · 到「代理」页增删改")
+                    text("代理服务器")
                         .size(p(DEV_TEXT))
                         .style(TextKind::Muted),
                     Space::with_height(Length::Fixed(p(6.0))),
@@ -1574,7 +1552,7 @@ impl App {
             body = body.push(
                 container(
                     text(format!(
-                        "默认动作：{}（规则都没命中时走这条）",
+                        "默认动作：{}",
                         describe_proxy_action(&config.default_action)
                     ))
                     .size(p(DEV_TEXT))
@@ -1615,7 +1593,7 @@ impl App {
 
         let mut list = column![
             row![
-                text("代理服务器（规则按名字引用这里）")
+                text("代理服务器")
                     .size(size)
                     .style(TextKind::Muted),
                 Space::with_width(Length::Fill),
@@ -1639,7 +1617,7 @@ impl App {
         if config.proxies.is_empty() {
             list = list.push(
                 container(
-                    text("还没有代理服务器。点右上角新增，填上你代理软件的地址和端口就行。")
+                    text("还没有代理服务器：点右上角 + 新增")
                         .size(size)
                         .style(TextKind::Muted),
                 )
@@ -1714,14 +1692,6 @@ impl App {
 
         let mut list = column![
             row![
-                text("都不命中时").size(size).style(TextKind::Muted),
-                Space::with_width(Length::Fixed(self.dev(8.0))),
-                pixel_button(
-                    describe_proxy_action(&config.default_action),
-                    ButtonKind::Secondary,
-                    Some(Message::DefaultActionCycled),
-                    size
-                ),
                 Space::with_width(Length::Fill),
                 pixel_button(
                     "+ 新增规则",
@@ -1732,10 +1702,6 @@ impl App {
                 Space::with_width(Length::Fixed(self.dev(10.0))),
             ]
             .align_items(iced::Alignment::Center),
-            Space::with_height(Length::Fixed(self.dev(4.0))),
-            text("从上往下匹配，第一条命中的生效")
-                .size(size)
-                .style(TextKind::Muted),
             Space::with_height(Length::Fixed(gap)),
         ];
 
@@ -1747,7 +1713,7 @@ impl App {
         if config.rules.is_empty() {
             list = list.push(
                 container(
-                    text("一条规则也没有，所有流量都走上面那个默认动作。")
+                    text("还没有规则，都按默认动作处理")
                         .size(size)
                         .style(TextKind::Muted),
                 )
@@ -1823,6 +1789,29 @@ impl App {
             );
         }
 
+        // 兜底行排在最下面、编号接着往下排：顺序和「都不命中时」一眼就懂，不用写字解释
+        list = list.push(Space::with_height(Length::Fixed(self.dev(6.0))));
+        list = list.push(
+            container(
+                row![
+                    text(format!("{:02}", total + 1)).size(size).style(TextKind::Muted),
+                    Space::with_width(Length::Fixed(self.dev(10.0))),
+                    text("其它".to_string()).size(size).style(TextKind::Gold),
+                    Space::with_width(Length::Fixed(self.dev(10.0))),
+                    pixel_button(
+                        describe_proxy_action(&config.default_action),
+                        ButtonKind::Secondary,
+                        Some(Message::DefaultActionCycled),
+                        size
+                    ),
+                ]
+                .align_items(iced::Alignment::Center),
+            )
+            .style(PanelKind::Inset)
+            .padding(self.dev(8.0))
+            .width(Length::Fill),
+        );
+
         scrollable(list).height(Length::Fill).into()
     }
 
@@ -1833,9 +1822,9 @@ impl App {
             return empty_panel(
                 "暂无连接",
                 if self.status.running {
-                    "守护进程在线，还没有连接被重定向到中继"
+                    "守护进程在线，还没有连接"
                 } else {
-                    "守护进程未运行，采不到连接"
+                    "守护进程没运行，采不到连接"
                 },
                 p(DEV_TEXT),
                 p(DEV_BIG),
@@ -1845,16 +1834,25 @@ impl App {
         let small = p(DEV_TEXT);
         let gap = p(8.0);
 
+        // 表头和每一行用同样的列宽，才对得齐
+        let process_col = p(264.0);
+        let rule_col = p(264.0);
+        let action_col = p(120.0);
+
         let mut list = column![
             row![
                 text("目标").size(small).style(TextKind::Muted),
                 Space::with_width(Length::Fill),
-                text("程序").size(small).style(TextKind::Muted),
+                container(text("程序").size(small).style(TextKind::Muted))
+                    .width(Length::Fixed(process_col)),
                 Space::with_width(Length::Fixed(gap)),
-                text("命中规则").size(small).style(TextKind::Muted),
+                container(text("命中规则").size(small).style(TextKind::Muted))
+                    .width(Length::Fixed(rule_col)),
                 Space::with_width(Length::Fixed(gap)),
-                text("动作").size(small).style(TextKind::Muted),
-            ],
+                container(text("动作").size(small).style(TextKind::Muted))
+                    .width(Length::Fixed(action_col)),
+            ]
+            .align_items(iced::Alignment::Center),
             Space::with_height(Length::Fixed(p(4.0))),
         ];
 
@@ -1881,11 +1879,17 @@ impl App {
                     row![
                         text(target).size(small).style(TextKind::Gold),
                         Space::with_width(Length::Fill),
-                        text(process).size(small).style(TextKind::Muted),
+                        // 程序和规则列给固定宽度，几行才对得齐
+                        container(text(clip(&process, 11)).size(small).style(TextKind::Muted))
+                            .width(Length::Fixed(process_col)),
                         Space::with_width(Length::Fixed(gap)),
-                        text(rule).size(small).style(TextKind::Muted),
+                        container(text(clip(&rule, 11)).size(small).style(TextKind::Muted))
+                            .width(Length::Fixed(rule_col)),
                         Space::with_width(Length::Fixed(gap)),
-                        text(record.action.clone()).size(small).style(action_kind),
+                        container(
+                            text(short_action(&record.action)).size(small).style(action_kind),
+                        )
+                        .width(Length::Fixed(action_col)),
                     ]
                     .align_items(iced::Alignment::Center),
                 )
@@ -2000,7 +2004,7 @@ fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
     let mut body = column![
         text(title.to_string()).size(size).style(TextKind::Gold),
         labeled_input(
-            "名字（规则靠它引用）",
+            "名字",
             "local-proxy",
             &form.name,
             size,
@@ -2013,30 +2017,39 @@ fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
             size,
             Message::ProxyFormAddr
         ),
+        // 两个选项都摆出来，选中那个高亮，不用写「点一下换」
         row![
             text("类型").size(size).style(TextKind::Muted),
             Space::with_width(Length::Fixed(size * 0.6)),
-            pixel_button(
-                form.kind.label(),
-                ButtonKind::Secondary,
-                Some(Message::ProxyFormKindCycled),
-                size
-            ),
-            Space::with_width(Length::Fixed(size * 0.5)),
-            text("点一下切换".to_string())
-                .size(size)
-                .style(TextKind::Muted),
+            {
+                let mut kinds = row![].align_items(iced::Alignment::Center);
+                for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+                    let style = if form.kind == kind {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    };
+                    kinds = kinds.push(pixel_button(
+                        kind.label(),
+                        style,
+                        Some(Message::ProxyFormKindSet(kind)),
+                        size,
+                    ));
+                    kinds = kinds.push(Space::with_width(Length::Fixed(size * 0.3)));
+                }
+                kinds
+            },
         ]
         .align_items(iced::Alignment::Center),
         labeled_input(
-            "认证用户名（可选，留空表示不要认证）",
+            "用户名",
             "user",
             &form.user,
             size,
             Message::ProxyFormUser
         ),
         labeled_input(
-            "认证密码（可选）",
+            "密码",
             "password",
             &form.pass,
             size,
@@ -2085,15 +2098,12 @@ fn rule_form_view(
     let mut body = column![
         text(title.to_string()).size(size).style(TextKind::Gold),
         labeled_input(
-            "规则名（可留空）",
+            "规则名",
             "GitHub 走代理",
             &form.name,
             size,
             Message::RuleFormName
         ),
-        text("满足下面全部条件时生效".to_string())
-            .size(size)
-            .style(TextKind::Muted),
     ]
     .spacing(size * 0.4);
 
@@ -2126,12 +2136,6 @@ fn rule_form_view(
 
         // 填「程序」这一行时，直接把正在跑的程序列出来点选，省得去打名字
         if row.kind == MatchKind::Process && !processes.is_empty() {
-            body = body.push(
-                text("点一个直接填上（只列你自己跑着的程序）".to_string())
-                    .size(size)
-                    .style(TextKind::Muted),
-            );
-
             // 一行最多放四个，放不下就换行，免得横向撑破面板
             for chunk in processes.chunks(4) {
                 let mut chips = row![].align_items(iced::Alignment::Center);
@@ -2164,18 +2168,23 @@ fn rule_form_view(
     let mut action_row = row![
         text("命中后".to_string()).size(size).style(TextKind::Muted),
         Space::with_width(Length::Fixed(size * 0.5)),
-        pixel_button(
-            form.action.label(),
-            ButtonKind::Secondary,
-            Some(Message::RuleFormActionCycled),
-            size
-        ),
-        Space::with_width(Length::Fixed(size * 0.5)),
-        text("点一下切换".to_string())
-            .size(size)
-            .style(TextKind::Muted),
     ]
     .align_items(iced::Alignment::Center);
+
+    for kind in [ActionKind::Proxy, ActionKind::Direct, ActionKind::Reject] {
+        let style = if form.action == kind {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        };
+        action_row = action_row.push(pixel_button(
+            kind.label(),
+            style,
+            Some(Message::RuleFormActionSet(kind)),
+            size,
+        ));
+        action_row = action_row.push(Space::with_width(Length::Fixed(size * 0.3)));
+    }
 
     if form.action == ActionKind::Proxy {
         let proxy_name = proxies
@@ -2184,12 +2193,21 @@ fn rule_form_view(
             .unwrap_or_else(|| "（没有代理）".to_string());
 
         action_row = action_row.push(Space::with_width(Length::Fixed(size * 0.5)));
-        action_row = action_row.push(pixel_button(
-            proxy_name,
-            ButtonKind::Primary,
-            (proxies.len() > 1).then_some(Message::RuleFormProxyCycled),
-            size
-        ));
+        // 只有一个代理时它就是唯一的去处，写成正文；有多个才是可点的选择器
+        if proxies.len() > 1 {
+            action_row = action_row.push(pixel_button(
+                proxy_name,
+                ButtonKind::Secondary,
+                Some(Message::RuleFormProxyCycled),
+                size,
+            ));
+        } else {
+            action_row = action_row.push(
+                text(proxy_name)
+                    .size(size)
+                    .style(TextKind::Cyan),
+            );
+        }
     }
 
     body = body.push(action_row);
@@ -2243,6 +2261,26 @@ fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAc
             }
         }
     }
+}
+
+/// 动作只留两个字：「经代理 ceshi」这种留给日志看，列表里对齐最重要。
+fn short_action(action: &str) -> &'static str {
+    if action.contains("拒绝") {
+        "拒绝"
+    } else if action.contains("代理") {
+        "代理"
+    } else {
+        "直连"
+    }
+}
+
+/// 太长就截断，免得把后面的列挤歪。
+fn clip(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("..");
+    }
+    out
 }
 
 /// 正在运行的程序名，给规则表单点选用。
