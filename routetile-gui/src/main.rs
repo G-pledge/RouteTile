@@ -1248,11 +1248,17 @@ impl App {
                     TextKind::Cyan,
                 ),
                 Space::with_width(Length::Fixed(p(8.0))),
+                self.stat_block("直连", &self.status.direct.to_string(), TextKind::Green),
+                Space::with_width(Length::Fixed(p(8.0))),
                 self.stat_block(
                     "拒绝",
                     &self.status.rejected.to_string(),
                     if self.status.rejected > 0 { TextKind::Red } else { TextKind::Muted },
                 ),
+                Space::with_width(Length::Fixed(p(8.0))),
+                self.stat_block("规则数", &rule_count.to_string(), TextKind::Muted),
+                Space::with_width(Length::Fixed(p(8.0))),
+                self.stat_block("代理数", &proxy_count.to_string(), TextKind::Muted),
             ],
             Space::with_height(Length::Fixed(p(8.0))),
             container(
@@ -1382,18 +1388,12 @@ impl App {
             body = body.push(Space::with_height(Length::Fixed(p(8.0))));
             body = body.push(
                 container(
-                    column![
-                        text(format!(
-                            "规则 {} 条 · 代理 {} 个 · 直连 {} 次",
-                            rule_count, proxy_count, self.status.direct
-                        ))
-                        .size(p(DEV_TEXT))
-                        .style(TextKind::Muted),
-                        Space::with_height(Length::Fixed(p(4.0))),
-                        text(format!("默认动作：{}", describe_proxy_action(&config.default_action)))
-                            .size(p(DEV_TEXT))
-                            .style(TextKind::Muted),
-                    ],
+                    text(format!(
+                        "默认动作：{}（规则都没命中时走这条）",
+                        describe_proxy_action(&config.default_action)
+                    ))
+                    .size(p(DEV_TEXT))
+                    .style(TextKind::Muted),
                 )
                 .style(PanelKind::Inset)
                 .padding(p(10.0))
