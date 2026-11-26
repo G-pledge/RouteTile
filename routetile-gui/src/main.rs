@@ -641,8 +641,10 @@ impl Application for App {
 
                     self.start_pending = None;
                     self.log("WM", &format!("自动启动失败：{}", why));
+                    // 命令本身够长，别塞进提示行里；放进「日志」页备查
+                    self.log("WM", &format!("手动启动命令：{}", manual));
                     self.notice = Some((
-                        format!("自动启动失败：{}。手动命令：{}", why, manual),
+                        format!("自动启动失败：{}。可以用 ▤ 复制启动命令到终端跑", why),
                         TextKind::Red,
                     ));
                 }
@@ -1451,24 +1453,14 @@ impl App {
                 (Some(config), false) if config.proxies.is_empty() => {
                     "配置里还没有代理服务器：先去「代理」页加一个".to_string()
                 }
-                (Some(_), false) => {
-                    "点右上角 ▶ 会弹出系统密码框；不行就用 ▤ 复制命令到终端跑".to_string()
+                (Some(_), false) if !pkexec_available() => {
+                    "这台机器没有 pkexec，弹不出密码框：点 ▤ 把启动命令复制到终端里跑".to_string()
                 }
+                (Some(_), false) => "还没启动：点右上角 ▶ 启动服务（会弹系统密码框）".to_string(),
                 (Some(_), true) => "● 守护进程在线，规则已在内核层生效".to_string(),
             }
         };
         body = body.push(container(text(hint).size(p(DEV_TEXT)).style(TextKind::Muted)));
-
-        if let Some(path) = &self.config_path {
-            if !running {
-                body = body.push(Space::with_height(Length::Fixed(p(4.0))));
-                body = body.push(container(
-                    text(format!("$ {}", manual_daemon_command(path)))
-                        .size(p(DEV_TEXT))
-                        .style(TextKind::Muted),
-                ));
-            }
-        }
 
         // 管谁。默认就是「全部程序」，不需要天天看，所以只用一行灰字说清；
         // 「只几个程序」是配置文件里的开关（intercept = "Cgroup"），
@@ -2807,9 +2799,36 @@ fn strip_ansi(text: &str) -> String {
 fn manual_daemon_command(config_path: &Path) -> String {
     format!(
         "sudo {} --config {}",
-        daemon_binary().display(),
-        config_path.display()
+        shorten_home(&daemon_binary()),
+        shorten_home(config_path)
     )
+}
+
+/// 把家目录缩成 `~`，复制出去的命令短一点。
+fn shorten_home(path: &Path) -> String {
+    let text = path.display().to_string();
+
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() && text.starts_with(&home) {
+            return format!("~{}", &text[home.len()..]);
+        }
+    }
+
+    text
+}
+
+/// 机器上有没有 pkexec（弹系统密码框用的提权工具）。
+fn pkexec_available() -> bool {
+    ["/usr/bin/pkexec", "/bin/pkexec", "/usr/local/bin/pkexec"]
+        .iter()
+        .any(|path| Path::new(path).exists())
+        || std::env::var("PATH")
+            .map(|paths| {
+                paths
+                    .split(':')
+                    .any(|dir| !dir.is_empty() && Path::new(dir).join("pkexec").exists())
+            })
+            .unwrap_or(false)
 }
 
 /// 通过系统授权窗口（pkexec）启动守护进程。
