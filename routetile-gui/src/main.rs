@@ -94,8 +94,6 @@ enum Message {
     // 写盘结果
     SaveDone(Result<String, String>),
 
-    // 选择接管范围（全部程序 / 只几个程序）
-    InterceptSet(InterceptScope),
 
     // 把程序放进路由组
     PidInputChanged(String),
@@ -970,34 +968,6 @@ impl Application for App {
                     ));
                 }
             },
-            Message::InterceptSet(option) => {
-                let Some(config) = self.config.as_mut() else {
-                    return Command::none();
-                };
-
-                if config.intercept == option {
-                    return Command::none();
-                }
-
-                config.intercept = option;
-
-                let now = match config.intercept {
-                    InterceptScope::All => "全部程序",
-                    InterceptScope::Cgroup => "只几个程序",
-                };
-
-                self.log("CGRP", &format!("管谁改成：{now}"));
-                self.notice = Some((
-                    format!(
-                        "已改成「{}」；这条只在启动时决定，点 ■ 再点 ▶ 才会生效",
-                        now
-                    ),
-                    TextKind::Gold,
-                ));
-
-                // 顺手存盘，免得改了没保存
-                return self.save_config_now();
-            }
             Message::PidInputChanged(value) => {
                 self.pid_input = value;
             }
@@ -1500,7 +1470,9 @@ impl App {
             }
         }
 
-        // 管谁：两种范围都摆出来，选中的高亮，免得要靠一个按钮猜「另一个是啥」
+        // 管谁。默认就是「全部程序」，不需要天天看，所以只用一行灰字说清；
+        // 「只几个程序」是配置文件里的开关（intercept = "Cgroup"），
+        // 那种情况下才把名单框露出来。
         let scope = self
             .config
             .as_ref()
@@ -1508,49 +1480,11 @@ impl App {
             .unwrap_or_default();
 
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-        body = body.push(
-            text("哪些程序的网络要过 RouteTile".to_string())
-                .size(p(DEV_TEXT))
-                .style(TextKind::Gold),
-        );
-
-        let mut scope_row = row![].align_items(iced::Alignment::Center);
-
-        for (option, label) in [
-            (InterceptScope::All, "全部程序"),
-            (InterceptScope::Cgroup, "只几个程序"),
-        ] {
-            if scope == option {
-                scope_row = scope_row.push(pixel_button(
-                    label,
-                    ButtonKind::Primary,
-                    Some(Message::InterceptSet(option)),
-                    p(DEV_TEXT),
-                ));
-            } else {
-                scope_row = scope_row.push(pixel_button(
-                    label,
-                    ButtonKind::Secondary,
-                    Some(Message::InterceptSet(option)),
-                    p(DEV_TEXT),
-                ));
-            }
-
-            scope_row = scope_row.push(Space::with_width(Length::Fixed(p(8.0))));
-        }
-
-        body = body.push(scope_row);
-        body = body.push(Space::with_height(Length::Fixed(p(4.0))));
 
         match scope {
             InterceptScope::All => {
                 body = body.push(
-                    text("这台机器上所有程序都被管，规则决定谁走代理、谁直连".to_string())
-                        .size(p(DEV_TEXT))
-                        .style(TextKind::Muted),
-                );
-                body = body.push(
-                    text("例外：以 root 身份跑的程序（比如系统更新、sudo 起的命令）不拦".to_string())
+                    text("所有程序的网络都过 RouteTile（root 身份的除外），由规则决定走代理还是直连".to_string())
                         .size(p(DEV_TEXT))
                         .style(TextKind::Muted),
                 );
