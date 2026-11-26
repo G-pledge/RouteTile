@@ -1,0 +1,9 @@
+# BPF 程序构建配置
+[build]
+target = "bpfel-unknown-none"
+
+[target.bpfel-unknown-none]
+rustflags = [
+  "-C", "link-arg=--disable-memory-builtins",
+  "-C", "overflow-checks=off",
+]

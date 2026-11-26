@@ -1,0 +1,44 @@
+[workspace]
+members = [
+    "routetile-core",
+    "routetile-daemon",
+    "routetile-cli",
+]
+exclude = [
+    "routetile-bpf",  # BPF 程序需要单独编译
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["routetile contributors"]
+license = "MIT"
+
+[workspace.dependencies]
+# 异步运行时
+tokio = { version = "1", features = ["full"] }
+# 序列化
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+# 网络
+tokio-socks = "0.5"
+# 日志
+tracing = "0.1"
+tracing-subscriber = "0.3"
+# 命令行
+clap = { version = "4", features = ["derive"] }
+# 错误处理
+anyhow = "1.0"
+thiserror = "1.0"
+# IP 地址处理
+ipnet = { version = "2.9", features = ["serde"] }
+# BPF
+aya = { version = "0.12", features = ["async_tokio"] }
+aya-log = "0.2"
+aya-bpf = "0.1.0"
+aya-log-ebpf = "0.1.0"
+# 进程间通信
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes = "1.5"

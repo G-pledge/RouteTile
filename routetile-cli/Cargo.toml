@@ -1,0 +1,15 @@
+[package]
+name = "routetile-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+
+routetile-core = { path = "../routetile-core" }

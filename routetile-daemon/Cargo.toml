@@ -1,0 +1,35 @@
+[package]
+name = "routetile-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+# workspace 依赖
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+
+# 本地依赖
+routetile-core = { path = "../routetile-core" }
+
+# BPF
+aya = { workspace = true }
+aya-log = { workspace = true }
+
+# 网络代理
+tokio-socks.workspace = true
+bytes.workspace = true
+
+# IPC
+tokio-util = { workspace = true }
+
+# 其他
+libc = "0.2"
+nix = { version = "0.28", features = ["user", "fs"] }

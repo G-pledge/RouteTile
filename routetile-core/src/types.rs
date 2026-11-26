@@ -1,0 +1,75 @@
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
+
+/// 连接信息（从 BPF 程序或应用传来）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionInfo {
+    /// 目标地址（域名或 IP）
+    pub destination: String,
+    /// 目标端口
+    pub port: u16,
+    /// 源进程 PID
+    pub pid: u32,
+    /// 协议类型
+    pub protocol: Protocol,
+}
+
+/// 协议类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+/// 代理动作
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyAction {
+    /// 直连
+    Direct,
+    /// 通过代理
+    Proxy(ProxyTarget),
+    /// 拒绝连接
+    Reject,
+}
+
+/// 代理目标配置
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyTarget {
+    /// 代理服务器地址
+    pub addr: SocketAddr,
+    /// 代理类型
+    pub proxy_type: ProxyType,
+    /// 认证信息（可选）
+    pub auth: Option<ProxyAuth>,
+}
+
+/// 代理类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyType {
+    Socks5,
+    Http,
+}
+
+/// 代理认证
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyAuth {
+    pub username: String,
+    pub password: String,
+}
+
+/// 匹配模式
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MatchPattern {
+    /// 精确域名
+    Domain(String),
+    /// 域名后缀（*.example.com）
+    DomainSuffix(String),
+    /// 域名关键词
+    DomainKeyword(String),
+    /// IP-CIDR
+    IpCidr(ipnet::IpNet),
+    /// 端口
+    Port(u16),
+    /// 端口范围
+    PortRange(u16, u16),
+}
