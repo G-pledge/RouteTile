@@ -3,6 +3,7 @@ members = [
     "routetile-core",
     "routetile-daemon",
     "routetile-cli",
+    "routetile-gui",
 ]
 exclude = [
     "routetile-bpf",  # BPF 程序需要单独编译
