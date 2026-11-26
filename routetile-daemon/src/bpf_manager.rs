@@ -25,6 +25,12 @@ impl BpfManager {
         ))
         .context("加载 BPF 程序失败")?;
 
+        // 打开 cgroup 目录获取文件描述符
+        use std::os::unix::io::AsRawFd;
+        let cgroup_file = std::fs::File::open(cgroup_path)
+            .context("打开 cgroup 目录失败")?;
+        let cgroup_fd = cgroup_file.as_raw_fd();
+
         // 附加到 cgroup
         let program: &mut CgroupSockAddr = bpf
             .program_mut("handle_connect4")
@@ -34,7 +40,7 @@ impl BpfManager {
 
         program.load().context("加载 BPF 程序失败")?;
         program
-            .attach(cgroup_path)
+            .attach(cgroup_fd)
             .context("附加 BPF 程序到 cgroup 失败")?;
 
         info!("BPF 程序已附加到: {:?}", cgroup_path);

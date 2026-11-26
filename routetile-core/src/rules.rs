@@ -13,6 +13,7 @@ pub struct RuleMatch {
 }
 
 /// 规则引擎
+#[derive(Clone)]
 pub struct RuleEngine {
     config: Config,
 }
