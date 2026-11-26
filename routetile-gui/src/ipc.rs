@@ -24,6 +24,7 @@ pub enum IpcMessage {
     Response { success: bool, message: String },
 }
 
+#[derive(Clone)]
 pub struct IpcClient {
     socket_path: String,
 }
