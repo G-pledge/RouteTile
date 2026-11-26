@@ -4,4 +4,7 @@ pub mod types;
 
 pub use config::Config;
 pub use rules::{RuleEngine, RuleMatch};
-pub use types::{ProxyAction, ProxyTarget, ProxyType, ConnectionInfo, Protocol, MatchPattern};
+pub use types::{
+    ConnectionInfo, ConnectionRecord, MatchPattern, Protocol, ProxyAction, ProxyTarget,
+    ProxyType,
+};

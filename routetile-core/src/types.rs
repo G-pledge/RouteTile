@@ -73,3 +73,14 @@ pub enum MatchPattern {
     /// 端口范围
     PortRange(u16, u16),
 }
+
+/// 一条已经处理过的连接记录（给图形界面展示用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionRecord {
+    /// 连接本身的信息
+    pub info: ConnectionInfo,
+    /// 命中的规则名（没有命中就是 None，走默认动作）
+    pub rule_name: Option<String>,
+    /// 实际执行的动作，人类可读
+    pub action: String,
+}

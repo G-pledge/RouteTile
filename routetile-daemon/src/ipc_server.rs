@@ -1,6 +1,6 @@
-use crate::stats::SharedStats;
+use crate::stats::{Recent, SharedStats};
 use anyhow::Result;
-use routetile_core::{Config, ConnectionInfo, RuleEngine};
+use routetile_core::{Config, ConnectionInfo, ConnectionRecord, RuleEngine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -17,11 +17,17 @@ pub enum IpcMessage {
     /// 状态响应
     StatusResponse {
         running: bool,
+        /// 内核钩子观测到的连接数
+        observed: u64,
         processed: u64,
         proxied: u64,
         direct: u64,
         rejected: u64,
     },
+    /// 查询最近的连接记录
+    ConnectionsRequest,
+    /// 最近连接记录的响应
+    ConnectionsResponse { conns: Vec<ConnectionRecord> },
     /// 连接事件通知
     ConnectionEvent { conn: ConnectionInfo },
     /// 重新加载配置
@@ -34,6 +40,7 @@ pub struct IpcServer {
     listener: UnixListener,
     engine: Arc<RwLock<RuleEngine>>,
     stats: SharedStats,
+    recent: Arc<Recent>,
     config_path: PathBuf,
 }
 
@@ -42,6 +49,7 @@ impl IpcServer {
         socket_path: &str,
         engine: Arc<RwLock<RuleEngine>>,
         stats: SharedStats,
+        recent: Arc<Recent>,
         config_path: impl Into<PathBuf>,
     ) -> Result<Self> {
         let path = Path::new(socket_path);
@@ -67,6 +75,7 @@ impl IpcServer {
             listener,
             engine,
             stats,
+            recent,
             config_path: config_path.into(),
         })
     }
@@ -127,12 +136,16 @@ impl IpcServer {
                 let snapshot = self.stats.snapshot();
                 IpcMessage::StatusResponse {
                     running: true,
+                    observed: self.stats.observed(),
                     processed: snapshot.processed,
                     proxied: snapshot.proxied,
                     direct: snapshot.direct,
                     rejected: snapshot.rejected,
                 }
             }
+            IpcMessage::ConnectionsRequest => IpcMessage::ConnectionsResponse {
+                conns: self.recent.snapshot(),
+            },
             IpcMessage::ReloadConfig => match self.reload() {
                 Ok(counts) => IpcMessage::Response {
                     success: true,

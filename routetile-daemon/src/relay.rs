@@ -1,0 +1,526 @@
+//! 本地中继：真正搬运字节的地方。
+//!
+//! 每来一条被重定向过来的连接：
+//! 1. 用 `SO_ORIGINAL_DST` 问内核「这条连接原本要去哪」
+//! 2. 需要域名规则时，先嗅一眼 TLS SNI / HTTP Host
+//! 3. 查规则引擎拿到动作（直连 / 走代理 / 拒绝）
+//! 4. 建上游连接，双向搬运字节
+
+use crate::proxy_handler::{self, Target};
+use crate::sniff::{self, Sniffed};
+use crate::stats::{Recent, SharedStats};
+use anyhow::Result;
+use routetile_core::types::ConnectionInfo;
+use routetile_core::{ConnectionRecord, Protocol, ProxyAction, RuleEngine};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{debug, info, warn};
+
+/// 中继主体。
+pub struct Relay {
+    engine: Arc<RwLock<RuleEngine>>,
+    stats: SharedStats,
+    recent: Arc<Recent>,
+    port: u16,
+    /// 嗅探最多等多久
+    sniff_budget: Duration,
+}
+
+impl Relay {
+    pub fn new(
+        engine: Arc<RwLock<RuleEngine>>,
+        stats: SharedStats,
+        recent: Arc<Recent>,
+        port: u16,
+        sniff_budget: Duration,
+    ) -> Self {
+        Self {
+            engine,
+            stats,
+            recent,
+            port,
+            sniff_budget,
+        }
+    }
+
+    pub async fn run(self) -> Result<()> {
+        let relay = Arc::new(self);
+
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, relay.port))
+            .await
+            .map_err(|e| anyhow::anyhow!("中继监听 127.0.0.1:{} 失败: {}", relay.port, e))?;
+        info!("中继监听 127.0.0.1:{}", relay.port);
+
+        // IPv6 目标会被重定向到 ::1，能监听就一起监听
+        if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, relay.port)).await {
+            info!("中继监听 [::1]:{}", relay.port);
+            let task_relay = Arc::clone(&relay);
+            tokio::spawn(async move { task_relay.accept_loop(v6).await });
+        }
+
+        relay.accept_loop(v4).await
+    }
+
+    async fn accept_loop(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        loop {
+            let (client, peer) = listener.accept().await?;
+            let relay = Arc::clone(&self);
+            tokio::spawn(async move {
+                if let Err(e) = relay.handle(client, peer).await {
+                    debug!("处理连接失败（{}）: {:#}", peer, e);
+                }
+            });
+        }
+    }
+
+    async fn handle(&self, client: TcpStream, peer: SocketAddr) -> Result<()> {
+        let Some(orig) = original_dst(&client) else {
+            warn!(
+                "拿不到连接的原始目标（{}）。通常是重定向规则没装上，\
+                 或者这条连接不是被重定向来的",
+                peer
+            );
+            return Ok(());
+        };
+
+        self.handle_orig(client, orig).await
+    }
+
+    /// 已知原始目标时的处理流程。
+    ///
+    /// 拆出来是为了能直接测：测试里不需要真的装 nftables 规则。
+    pub async fn handle_orig(&self, client: TcpStream, orig: SocketAddr) -> Result<()> {
+        // 只有配置里存在域名规则时才值得花时间嗅探
+        let needs_domain = self
+            .engine
+            .read()
+            .map(|engine| engine.uses_domain_rules())
+            .unwrap_or(false);
+
+        let host = if needs_domain {
+            match sniff::sniff_host(&client, orig.port(), self.sniff_budget).await {
+                Sniffed::Host(host) => Some(host),
+                Sniffed::Unknown => None,
+            }
+        } else {
+            None
+        };
+
+        let dest = match &host {
+            Some(host) => Target::Name {
+                host: host.clone(),
+                port: orig.port(),
+            },
+            None => proxy_handler::ip_target(orig.ip(), orig.port()),
+        };
+
+        let conn = ConnectionInfo {
+            destination: dest.host(),
+            port: orig.port(),
+            // 内核钩子看到的是原始连接，中继这边只能尽力；不猜 PID
+            pid: 0,
+            protocol: Protocol::Tcp,
+        };
+
+        let rule_match = match self.engine.read() {
+            Ok(engine) => engine.match_connection(&conn),
+            Err(_) => {
+                warn!("规则引擎锁已损坏，连接按直连处理");
+                return Ok(());
+            }
+        };
+
+        let action_text = describe(&rule_match.action);
+        self.recent.push(ConnectionRecord {
+            info: conn.clone(),
+            rule_name: rule_match.rule_name.clone(),
+            action: action_text.clone(),
+        });
+
+        match &rule_match.action {
+            ProxyAction::Direct => {
+                self.stats.record_processed();
+                self.stats.record_direct();
+                info!("直连 {}:{}", dest.host(), dest.port());
+
+                match proxy_handler::connect_direct(orig).await {
+                    Ok(upstream) => self.splice(client, upstream).await,
+                    Err(e) => warn!("直连 {}:{} 失败: {:#}", dest.host(), dest.port(), e),
+                }
+            }
+            ProxyAction::Proxy(target) => {
+                self.stats.record_processed();
+                self.stats.record_proxied();
+                info!(
+                    "经代理 {:?} {} 转发 {}:{}",
+                    target.proxy_type,
+                    target.addr,
+                    dest.host(),
+                    dest.port()
+                );
+
+                match proxy_handler::open_via(target, &dest).await {
+                    Ok(upstream) => self.splice(client, upstream).await,
+                    Err(e) => warn!("通过代理转发 {}:{} 失败: {:#}", dest.host(), dest.port(), e),
+                }
+            }
+            ProxyAction::Reject => {
+                self.stats.record_processed();
+                self.stats.record_rejected();
+                info!("拒绝 {}:{}（动作 {}）", dest.host(), dest.port(), action_text);
+                // 直接 drop，客户端会看到连接被关闭
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn splice(&self, mut client: TcpStream, mut upstream: TcpStream) {
+        match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+            Ok((c2s, s2c)) => debug!("连接结束：上行 {} 字节，下行 {} 字节", c2s, s2c),
+            Err(e) => debug!("转发中断: {:?}", e),
+        }
+    }
+}
+
+fn describe(action: &ProxyAction) -> String {
+    match action {
+        ProxyAction::Direct => "直连".to_string(),
+        ProxyAction::Reject => "拒绝".to_string(),
+        ProxyAction::Proxy(target) => format!("代理 {:?}", target.proxy_type),
+    }
+}
+
+/// 问内核这条连接原本的目标地址。
+///
+/// 连接是被 NAT 重定向过来的，套接字自己只知道中继的地址，
+/// 原始目标要靠 `SO_ORIGINAL_DST` 从 conntrack 里取。
+fn original_dst(stream: &TcpStream) -> Option<SocketAddr> {
+    let fd = stream.as_raw_fd();
+    let local = stream.local_addr().ok()?;
+
+    if local.is_ipv4() {
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_IP,
+                libc::SO_ORIGINAL_DST,
+                &mut addr as *mut libc::sockaddr_in as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if ret != 0 {
+            return None;
+        }
+
+        let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+        let port = u16::from_be(addr.sin_port);
+        Some(SocketAddr::new(IpAddr::V4(ip), port))
+    } else {
+        let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_IPV6,
+                libc::IP6T_SO_ORIGINAL_DST,
+                &mut addr as *mut libc::sockaddr_in6 as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if ret != 0 {
+            return None;
+        }
+
+        let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
+        let port = u16::from_be(addr.sin6_port);
+        Some(SocketAddr::new(IpAddr::V6(ip), port))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use routetile_core::config::{NamedProxy, Rule, RuleAction};
+    use routetile_core::MatchPattern;
+    use routetile_core::ProxyType;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 回显服务器：收到什么就吐回什么。
+    async fn echo_server() -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        addr
+    }
+
+    fn base_config() -> routetile_core::Config {
+        routetile_core::Config {
+            proxies: Vec::new(),
+            rules: Vec::new(),
+            default_action: ProxyAction::Direct,
+            socket_path: "/tmp/none.sock".into(),
+            log_level: "error".into(),
+        }
+    }
+
+    /// 起一个中继，把 `orig` 当作这条连接的原始目标，返回客户端这一端。
+    async fn client_through_relay(
+        engine: RuleEngine,
+        stats: SharedStats,
+        orig: SocketAddr,
+    ) -> TcpStream {
+        let relay = Arc::new(Relay::new(
+            Arc::new(RwLock::new(engine)),
+            Arc::clone(&stats),
+            Recent::shared(),
+            0,
+            Duration::from_millis(30),
+        ));
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(relay_addr).await.unwrap();
+        let (relay_side, peer) = listener.accept().await.unwrap();
+
+        tokio::spawn(async move {
+            let _ = peer;
+            let _ = relay.handle_orig(relay_side, orig).await;
+        });
+
+        client
+    }
+
+    async fn roundtrip(mut client: TcpStream) -> Vec<u8> {
+        client.write_all(b"ping-pong").await.unwrap();
+        let mut buf = vec![0u8; 9];
+        client.read_exact(&mut buf).await.unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn 直连路径真的搬运字节() {
+        let target = echo_server().await;
+        let stats = crate::stats::Stats::shared();
+
+        let client = client_through_relay(
+            RuleEngine::new(base_config()),
+            Arc::clone(&stats),
+            target,
+        )
+        .await;
+
+        assert_eq!(roundtrip(client).await, b"ping-pong");
+        assert_eq!(stats.snapshot().direct, 1);
+        assert_eq!(stats.snapshot().proxied, 0);
+    }
+
+    #[tokio::test]
+    async fn 拒绝规则会断掉连接() {
+        let target = echo_server().await;
+        let stats = crate::stats::Stats::shared();
+
+        let mut config = base_config();
+        config.default_action = ProxyAction::Reject;
+
+        let mut client = client_through_relay(RuleEngine::new(config), Arc::clone(&stats), target)
+            .await;
+
+        client.write_all(b"ping-pong").await.unwrap();
+        let mut buf = vec![0u8; 9];
+        // 连接被拒绝，读到 0 字节（EOF）或直接报错
+        let read = client.read(&mut buf).await;
+        match read {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("被拒绝的连接居然回了 {} 字节", n),
+        }
+        assert_eq!(stats.snapshot().rejected, 1);
+    }
+
+    /// 假的 SOCKS5 服务器：握手后回显，并记录客户端请求的目标。
+    async fn fake_socks5(record: Arc<std::sync::Mutex<(String, u16)>>, seen: Arc<AtomicU16>) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let record = Arc::clone(&record);
+                let seen = Arc::clone(&seen);
+
+                tokio::spawn(async move {
+                    // 问候
+                    let mut head = [0u8; 2];
+                    stream.read_exact(&mut head).await.ok()?;
+                    let mut methods = vec![0u8; head[1] as usize];
+                    stream.read_exact(&mut methods).await.ok()?;
+                    stream.write_all(&[0x05, 0x00]).await.ok()?;
+
+                    // 请求
+                    let mut req = [0u8; 4];
+                    stream.read_exact(&mut req).await.ok()?;
+                    let host = match req[3] {
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            stream.read_exact(&mut ip).await.ok()?;
+                            format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+                        }
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            stream.read_exact(&mut len).await.ok()?;
+                            let mut name = vec![0u8; len[0] as usize];
+                            stream.read_exact(&mut name).await.ok()?;
+                            String::from_utf8_lossy(&name).to_string()
+                        }
+                        _ => return None,
+                    };
+                    let mut port = [0u8; 2];
+                    stream.read_exact(&mut port).await.ok()?;
+                    let port = u16::from_be_bytes(port);
+
+                    if let Ok(mut slot) = record.lock() {
+                        *slot = (host, port);
+                    }
+                    seen.fetch_add(1, Ordering::Relaxed);
+
+                    // 成功响应，绑定地址随便填
+                    stream
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .ok()?;
+
+                    // 之后回显
+                    let mut buf = vec![0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+
+        addr
+    }
+
+    #[tokio::test]
+    async fn 走代理路径真的搬运字节() {
+        let target = echo_server().await;
+        let record = Arc::new(std::sync::Mutex::new((String::new(), 0)));
+        let seen = Arc::new(AtomicU16::new(0));
+        let proxy_addr = fake_socks5(Arc::clone(&record), Arc::clone(&seen)).await;
+
+        let stats = crate::stats::Stats::shared();
+
+        let mut config = base_config();
+        config.proxies.push(NamedProxy {
+            name: "fake".into(),
+            addr: proxy_addr,
+            proxy_type: ProxyType::Socks5,
+            auth: None,
+        });
+        config.rules.push(Rule {
+            name: Some("测试走代理".into()),
+            matches: vec![MatchPattern::Port(target.port())],
+            action: RuleAction::Proxy {
+                Proxy: "fake".into(),
+            },
+        });
+
+        let client = client_through_relay(RuleEngine::new(config), Arc::clone(&stats), target).await;
+
+        assert_eq!(roundtrip(client).await, b"ping-pong");
+        assert_eq!(stats.snapshot().proxied, 1);
+        assert_eq!(seen.load(Ordering::Relaxed), 1, "假代理没被连上");
+
+        let (host, port) = record.lock().unwrap().clone();
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(port, target.port(), "代理收到的目标端口不对");
+    }
+
+    /// 需要本机 127.0.0.1:7897 上有一个 HTTP 代理。
+    ///
+    /// 串联验证：嗅探 Host → 命中域名规则 → HTTP CONNECT → 双向搬运。
+    #[tokio::test]
+    #[ignore]
+    async fn 真实_http_代理加域名嗅探() {
+        let proxy_addr: SocketAddr = "127.0.0.1:7897".parse().unwrap();
+
+        let ip = tokio::net::lookup_host("example.com:80")
+            .await
+            .unwrap()
+            .find(|addr| addr.is_ipv4())
+            .expect("解析 example.com 失败");
+
+        let stats = crate::stats::Stats::shared();
+        let mut config = base_config();
+        config.proxies.push(NamedProxy {
+            name: "local".into(),
+            addr: proxy_addr,
+            proxy_type: ProxyType::Http,
+            auth: None,
+        });
+        config.rules.push(Rule {
+            name: Some("example.com 走代理".into()),
+            matches: vec![MatchPattern::DomainSuffix("example.com".into())],
+            action: RuleAction::Proxy { Proxy: "local".into() },
+        });
+
+        let mut client = client_through_relay(RuleEngine::new(config), Arc::clone(&stats), ip).await;
+
+        client
+            .write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(15), client.read(&mut buf))
+            .await
+            .expect("等响应超时")
+            .expect("读响应失败");
+
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            text.starts_with("HTTP/1."),
+            "响应不像 HTTP：{}",
+            text.lines().next().unwrap_or("")
+        );
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.proxied, 1, "应该走代理，实际统计 {:?}", snapshot);
+    }
+}

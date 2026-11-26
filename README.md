@@ -32,8 +32,30 @@ routetile-daemon (root)  ←→  routetile-cli (user)
 - [x] 守护进程（IPC、统计、配置热重载）
 - [x] 命令行工具
 - [x] GUI（8-bit 像素风格）
-- [ ] 真正的流量转发（规则判定已通，转发待接线）
-- [ ] IPv6 / UDP 拦截
+- [x] 真正的流量转发（TCP，含 TLS SNI / HTTP Host 嗅探）
+- [ ] UDP 转发
+- [ ] 进程 PID 归属（内核钩子看得到，中继侧暂未关联）
+
+## 数据面怎么走
+
+```
+进程 connect() ──▶ eBPF 钩子（观测，上报 pid/目标）
+      │
+      ▼
+nftables 重定向（按 cgroup 匹配）──▶ 本地中继 127.0.0.1:12345
+                                      │
+                                      ├─ SO_ORIGINAL_DST 取回原始目标
+                                      ├─ 嗅探 TLS SNI / HTTP Host（有域名规则时）
+                                      ├─ 规则引擎判定
+                                      └─ 直连 / SOCKS5 / HTTP CONNECT → 双向搬运
+```
+
+为什么要 nftables：eBPF 的 connect 钩子能在内核里改写目标地址，但改写之后
+用户态就拿不到「原始目标」了（钩子里没有可靠的关联键可以交给用户态）。
+只有 netfilter 的 NAT 重定向能保留原始目标，用户态再用 `SO_ORIGINAL_DST` 取回来。
+所以分工是：eBPF 负责观测和上报，nftables 负责把流量引到中继，中继负责真正转发。
+
+防回环有三道保险：中继自己的 socket 打 `SO_MARK` 标记、root 进程放行、回环地址放行。
 
 ## GUI
 

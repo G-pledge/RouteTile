@@ -65,3 +65,35 @@ ROUTETILE_SCALE=1.25 ./target/release/routetile-gui
 
 `启动服务` / `停止服务` 两个按钮不会自己提权，点了只会提示该执行的命令；
 `重新载入` 会通过 IPC 让守护进程重读配置文件，这个是真动作。
+
+## 真机验证转发（需要 root）
+
+```bash
+# 1. 建一个只用于测试的 cgroup
+sudo mkdir -p /sys/fs/cgroup/rt-test
+
+# 2. 起守护进程，只作用于这个 cgroup
+sudo ./target/release/routetile-daemon \
+     --config config.toml \
+     --cgroup /sys/fs/cgroup/rt-test \
+     --relay-port 12345
+
+# 3. 另开一个终端，把当前 shell 自己塞进这个 cgroup
+echo $$ | sudo tee /sys/fs/cgroup/rt-test/cgroup.procs
+
+# 4. 在同一个终端里跑，会被中继接管
+curl -sS -m 10 -o /dev/null -w "%{http_code}\n" https://example.com
+```
+
+看三处就知道通没通：
+
+1. 守护进程日志里出现 `经代理 Http 127.0.0.1:7897 转发 example.com:443`
+2. 上面 curl 打印出 `200`
+3. 图形界面「连接」页出现一行，命中规则是「GitHub 走代理」这类域名规则
+
+排查用：
+
+- `--no-redirect` 只跑观测和 IPC，不装重定向规则
+- 页脚「内核观测 N · 中继处理 M」：N 涨 M 不涨，说明重定向规则没生效
+- `sudo nft list table inet routetile` 看规则在不在
+- 退出时守护进程会自动删掉规则；异常退出可手动 `sudo nft delete table inet routetile`

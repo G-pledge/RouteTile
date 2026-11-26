@@ -1,5 +1,5 @@
 use anyhow::Result;
-use routetile_core::ConnectionInfo;
+use routetile_core::{ConnectionInfo, ConnectionRecord};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -8,6 +8,8 @@ use tokio::net::UnixStream;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Status {
     pub running: bool,
+    /// 内核钩子观测到的连接数
+    pub observed: u64,
     pub processed: u64,
     pub proxied: u64,
     pub direct: u64,
@@ -23,11 +25,16 @@ pub enum IpcMessage {
     /// 状态响应
     StatusResponse {
         running: bool,
+        observed: u64,
         processed: u64,
         proxied: u64,
         direct: u64,
         rejected: u64,
     },
+    /// 查询最近连接记录
+    ConnectionsRequest,
+    /// 最近连接记录的响应
+    ConnectionsResponse { conns: Vec<ConnectionRecord> },
     /// 连接事件通知
     ConnectionEvent { conn: ConnectionInfo },
     /// 重新加载配置
@@ -70,17 +77,30 @@ impl IpcClient {
         match response {
             IpcMessage::StatusResponse {
                 running,
+                observed,
                 processed,
                 proxied,
                 direct,
                 rejected,
             } => Ok(Status {
                 running,
+                observed,
                 processed,
                 proxied,
                 direct,
                 rejected,
             }),
+            IpcMessage::Response { message, .. } => anyhow::bail!("{}", message),
+            _ => anyhow::bail!("意外的响应类型"),
+        }
+    }
+
+    /// 查询最近的连接记录
+    pub async fn get_connections(&self) -> Result<Vec<ConnectionRecord>> {
+        let response = self.send_message(&IpcMessage::ConnectionsRequest).await?;
+
+        match response {
+            IpcMessage::ConnectionsResponse { conns } => Ok(conns),
             IpcMessage::Response { message, .. } => anyhow::bail!("{}", message),
             _ => anyhow::bail!("意外的响应类型"),
         }

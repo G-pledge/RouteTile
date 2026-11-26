@@ -7,7 +7,7 @@ use iced::{
     Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
 };
 use routetile_core::config::RuleAction;
-use routetile_core::types::{ConnectionInfo, MatchPattern, ProxyAction};
+use routetile_core::types::{ConnectionRecord, MatchPattern, ProxyAction};
 use routetile_core::Config;
 
 use ipc::{IpcClient, Status};
@@ -50,6 +50,7 @@ enum Message {
     StopDaemon,
     ReloadConfig,
     StatusUpdate(Result<Status, String>),
+    ConnectionsUpdate(Result<Vec<ConnectionRecord>, String>),
     ReloadFinished(Result<String, String>),
     Tick,
 }
@@ -78,7 +79,7 @@ struct App {
     tab: Tab,
     status: Status,
     config: Option<Config>,
-    connections: Vec<ConnectionInfo>,
+    connections: Vec<ConnectionRecord>,
     ipc: IpcClient,
     socket_path: String,
     notice: Option<(String, TextKind)>,
@@ -201,10 +202,22 @@ impl Application for App {
             }
             Message::Tick => {
                 let client = self.ipc.clone();
-                return Command::perform(
-                    async move { client.get_status().await.map_err(|e| e.to_string()) },
-                    Message::StatusUpdate,
-                );
+                let client2 = self.ipc.clone();
+                return Command::batch(vec![
+                    Command::perform(
+                        async move { client.get_status().await.map_err(|e| e.to_string()) },
+                        Message::StatusUpdate,
+                    ),
+                    Command::perform(
+                        async move { client2.get_connections().await.map_err(|e| e.to_string()) },
+                        Message::ConnectionsUpdate,
+                    ),
+                ]);
+            }
+            Message::ConnectionsUpdate(result) => {
+                if let Ok(conns) = result {
+                    self.connections = conns;
+                }
             }
         }
 
@@ -268,7 +281,7 @@ impl Application for App {
                     .size(p(DEV_TEXT))
                     .style(TextKind::Muted),
                 Space::with_width(Length::Fill),
-                text(format!("已处理 {}", self.status.processed))
+                text(format!("内核观测 {} · 中继处理 {}", self.status.observed, self.status.processed))
                     .size(p(DEV_TEXT))
                     .style(TextKind::Muted),
             ]
@@ -538,7 +551,7 @@ impl App {
             return empty_panel(
                 "暂无连接",
                 if self.status.running {
-                    "守护进程在线，还没有程序命中代理规则"
+                    "守护进程在线，还没有连接被重定向到中继"
                 } else {
                     "守护进程未运行，采不到连接"
                 },
@@ -547,25 +560,40 @@ impl App {
             );
         }
 
-        let mut list = column![];
+        let small = p(DEV_TEXT);
+        let gap = p(8.0);
 
-        for (idx, conn) in self.connections.iter().enumerate() {
+        let mut list = column![
+            row![
+                text("目标").size(small).style(TextKind::Muted),
+                Space::with_width(Length::Fill),
+                text("命中规则").size(small).style(TextKind::Muted),
+                Space::with_width(Length::Fixed(gap)),
+                text("动作").size(small).style(TextKind::Muted),
+            ],
+            Space::with_height(Length::Fixed(p(4.0))),
+        ];
+
+        // 最新的排在最上面
+        for record in self.connections.iter().rev() {
+            let target = format!("{}:{}", record.info.destination, record.info.port);
+            let rule = record.rule_name.clone().unwrap_or_else(|| "默认".to_string());
+            let action_kind = if record.action.contains("拒绝") {
+                TextKind::Red
+            } else if record.action.contains("代理") {
+                TextKind::Cyan
+            } else {
+                TextKind::Green
+            };
+
             list = list.push(
                 container(
                     row![
-                        text(format!("{:03}", idx + 1))
-                            .size(p(DEV_TEXT))
-                            .style(TextKind::Muted),
-                        text(format!("{}:{}", conn.destination, conn.port))
-                            .size(p(DEV_TEXT))
-                            .style(TextKind::Gold),
+                        text(target).size(small).style(TextKind::Gold),
                         Space::with_width(Length::Fill),
-                        text(format!("pid {}", conn.pid))
-                            .size(p(DEV_TEXT))
-                            .style(TextKind::Muted),
-                        text(format!("{:?}", conn.protocol))
-                            .size(p(DEV_TEXT))
-                            .style(TextKind::Cyan),
+                        text(rule).size(small).style(TextKind::Muted),
+                        Space::with_width(Length::Fixed(gap)),
+                        text(record.action.clone()).size(small).style(action_kind),
                     ]
                     .align_items(iced::Alignment::Center),
                 )

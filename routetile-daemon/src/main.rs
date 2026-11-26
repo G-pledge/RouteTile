@@ -1,6 +1,9 @@
 mod bpf_manager;
+mod firewall;
 mod ipc_server;
 mod proxy_handler;
+mod relay;
+mod sniff;
 mod stats;
 
 use anyhow::{Context, Result};
@@ -21,6 +24,18 @@ struct Args {
     /// cgroup 路径（要代理的进程组）
     #[arg(short = 'g', long, default_value = "/sys/fs/cgroup")]
     cgroup: PathBuf,
+
+    /// 本地中继监听端口
+    #[arg(long, default_value_t = 12345)]
+    relay_port: u16,
+
+    /// 不安装 nftables 重定向规则（只跑观测和 IPC，便于排查问题）
+    #[arg(long)]
+    no_redirect: bool,
+
+    /// 嗅探域名最多等待的毫秒数
+    #[arg(long, default_value_t = 200)]
+    sniff_ms: u64,
 }
 
 #[tokio::main]
@@ -49,32 +64,73 @@ async fn main() -> Result<()> {
         .context("初始化 BPF 管理器失败")?;
     info!("BPF 程序已加载并附加到 cgroup");
 
-    // 规则引擎与统计：BPF 事件循环和 IPC 服务器共享同一份
+    // 规则引擎、统计、最近连接：中继、BPF 事件循环、IPC 服务器共享同一份
     let socket_path = config.socket_path.clone();
-    let engine = Arc::new(RwLock::new(RuleEngine::new(config)));
+    let engine = Arc::new(RwLock::new(RuleEngine::new(config.clone())));
     let stats = stats::Stats::shared();
+    let recent = stats::Recent::shared();
+
+    // 上游代理地址要放行，否则代理自身的流量会被规则再拐回中继
+    let bypass: Vec<std::net::SocketAddr> = config
+        .proxies
+        .iter()
+        .map(|proxy| proxy.addr)
+        .collect();
+
+    // 安装重定向规则（活着期间有效，退出时自动清掉）
+    let redirect_guard = if args.no_redirect {
+        info!("--no-redirect：跳过 nftables 规则，只有观测和 IPC 生效");
+        None
+    } else {
+        Some(
+            firewall::RedirectGuard::install(&args.cgroup, args.relay_port, &bypass)
+                .context("安装重定向规则失败（需要 root 和 nftables）")?,
+        )
+    };
+
+    // 中继：真正搬运字节的地方
+    let relay = relay::Relay::new(
+        Arc::clone(&engine),
+        Arc::clone(&stats),
+        Arc::clone(&recent),
+        args.relay_port,
+        std::time::Duration::from_millis(args.sniff_ms),
+    );
 
     // 启动 IPC 服务器
     let ipc_server = ipc_server::IpcServer::new(
         &socket_path,
         Arc::clone(&engine),
         Arc::clone(&stats),
+        Arc::clone(&recent),
         &args.config,
     )
     .context("创建 IPC 服务器失败")?;
 
-    // 启动事件处理循环
+    info!(
+        "就绪：中继端口 {}，嗅探超时 {}ms，重定向规则 {}",
+        args.relay_port,
+        args.sniff_ms,
+        if redirect_guard.is_some() { "已安装" } else { "未安装" }
+    );
+
     tokio::select! {
-        result = bpf.run_event_loop(Arc::clone(&engine), Arc::clone(&stats)) => {
+        result = bpf.run_event_loop(Arc::clone(&stats)) => {
             error!("BPF 事件循环退出: {:?}", result);
         }
         result = ipc_server.run() => {
             error!("IPC 服务器退出: {:?}", result);
         }
+        result = relay.run() => {
+            error!("中继退出: {:?}", result);
+        }
         _ = tokio::signal::ctrl_c() => {
             info!("收到 Ctrl-C，正在关闭...");
         }
     }
+
+    // 显式清理，保证异常退出也不留脏规则
+    drop(redirect_guard);
 
     Ok(())
 }

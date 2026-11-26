@@ -8,11 +8,11 @@ use aya::{
     Bpf,
 };
 use bytes::BytesMut;
-use routetile_core::{Config, ConnectionInfo, Protocol, RuleEngine};
+use routetile_core::{Config, ConnectionInfo, Protocol};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tokio::task;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 pub struct BpfManager {
     bpf: Bpf,
@@ -51,7 +51,6 @@ impl BpfManager {
     /// 运行事件循环，处理从 BPF 程序接收的连接事件
     pub async fn run_event_loop(
         mut self,
-        engine: Arc<RwLock<RuleEngine>>,
         stats: SharedStats,
     ) -> Result<()> {
         // 获取 perf event array
@@ -65,7 +64,6 @@ impl BpfManager {
 
         for cpu_id in cpus {
             let mut buf = perf_array.open(cpu_id, None)?;
-            let engine = Arc::clone(&engine);
             let stats = Arc::clone(&stats);
 
             let task = task::spawn(async move {
@@ -78,7 +76,7 @@ impl BpfManager {
                             for buf in buffers.iter_mut().take(read.read) {
                                 let event = parse_event(buf);
                                 if let Some(conn) = event {
-                                    Self::handle_connection(&engine, &stats, &conn).await;
+                                    Self::handle_connection(&stats, &conn);
                                 }
                             }
                         }
@@ -101,44 +99,13 @@ impl BpfManager {
         Ok(())
     }
 
-    async fn handle_connection(
-        engine: &Arc<RwLock<RuleEngine>>,
-        stats: &SharedStats,
-        conn: &ConnectionInfo,
-    ) {
-        debug!("新连接: {}:{} (pid={})", conn.destination, conn.port, conn.pid);
-        stats.record_processed();
-
-        // 取锁只包住匹配这一下，不要在持锁时 await
-        let rule_match = match engine.read() {
-            Ok(engine) => engine.match_connection(conn),
-            Err(_) => {
-                error!("规则引擎锁已损坏，无法匹配连接");
-                return;
-            }
-        };
-
-        info!(
-            "连接 {}:{} 匹配规则: {:?} -> {:?}",
-            conn.destination, conn.port, rule_match.rule_name, rule_match.action
+    /// 内核钩子只负责「看见」，转发由中继负责，两边统计不重叠。
+    fn handle_connection(stats: &SharedStats, conn: &ConnectionInfo) {
+        stats.record_observed();
+        debug!(
+            "内核观测到连接: {}:{} (pid={}, {:?})",
+            conn.destination, conn.port, conn.pid, conn.protocol
         );
-
-        match rule_match.action {
-            routetile_core::ProxyAction::Direct => {
-                stats.record_direct();
-                debug!("直连");
-            }
-            routetile_core::ProxyAction::Proxy(target) => {
-                stats.record_proxied();
-                debug!("通过代理: {:?}", target);
-                // TODO: 真正建立到代理的连接并转发流量
-            }
-            routetile_core::ProxyAction::Reject => {
-                stats.record_rejected();
-                warn!("拒绝连接");
-                // TODO: 让 BPF 侧返回拒绝码
-            }
-        }
     }
 }
 
