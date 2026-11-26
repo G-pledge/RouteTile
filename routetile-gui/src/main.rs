@@ -94,8 +94,8 @@ enum Message {
     // 写盘结果
     SaveDone(Result<String, String>),
 
-    // 切换接管范围（全部程序 / 只管名单）
-    InterceptCycled,
+    // 选择接管范围（全部程序 / 只几个程序）
+    InterceptSet(InterceptScope),
 
     // 把程序放进路由组
     PidInputChanged(String),
@@ -970,25 +970,26 @@ impl Application for App {
                     ));
                 }
             },
-            Message::InterceptCycled => {
+            Message::InterceptSet(option) => {
                 let Some(config) = self.config.as_mut() else {
                     return Command::none();
                 };
 
-                config.intercept = match config.intercept {
-                    InterceptScope::All => InterceptScope::Cgroup,
-                    InterceptScope::Cgroup => InterceptScope::All,
-                };
+                if config.intercept == option {
+                    return Command::none();
+                }
+
+                config.intercept = option;
 
                 let now = match config.intercept {
-                    InterceptScope::All => "全部程序（root 除外）",
-                    InterceptScope::Cgroup => "只有名单里的程序",
+                    InterceptScope::All => "全部程序",
+                    InterceptScope::Cgroup => "只几个程序",
                 };
 
-                self.log("CGRP", &format!("接管范围改成：{now}"));
+                self.log("CGRP", &format!("管谁改成：{now}"));
                 self.notice = Some((
                     format!(
-                        "接管范围已改成「{}」；这条只在启动时决定，点 ■ 再点 ▶ 才生效",
+                        "已改成「{}」；这条只在启动时决定，点 ■ 再点 ▶ 才会生效",
                         now
                     ),
                     TextKind::Gold,
@@ -1499,7 +1500,7 @@ impl App {
             }
         }
 
-        // 接管范围：谁来被管，是「全部程序」还是「只有名单里的」
+        // 管谁：两种范围都摆出来，选中的高亮，免得要靠一个按钮猜「另一个是啥」
         let scope = self
             .config
             .as_ref()
@@ -1507,46 +1508,56 @@ impl App {
             .unwrap_or_default();
 
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-
-        let mut scope_row = row![
-            text("接管范围".to_string())
+        body = body.push(
+            text("哪些程序的网络要过 RouteTile".to_string())
                 .size(p(DEV_TEXT))
                 .style(TextKind::Gold),
-            Space::with_width(Length::Fixed(p(10.0))),
-            text(match scope {
-                InterceptScope::All => "全部程序（root 进程除外）".to_string(),
-                InterceptScope::Cgroup => "只有下面名单里的程序".to_string(),
-            })
-            .size(p(DEV_TEXT))
-            .style(TextKind::Muted),
-            Space::with_width(Length::Fixed(p(10.0))),
-        ]
-        .align_items(iced::Alignment::Center);
+        );
 
-        // 改了要重启才生效，所以按钮文案说实话
-        scope_row = scope_row.push(pixel_button(
-            match scope {
-                InterceptScope::All => "改成只管名单",
-                InterceptScope::Cgroup => "改成全部程序",
-            },
-            ButtonKind::Secondary,
-            Some(Message::InterceptCycled),
-            p(DEV_TEXT),
-        ));
+        let mut scope_row = row![].align_items(iced::Alignment::Center);
+
+        for (option, label) in [
+            (InterceptScope::All, "全部程序"),
+            (InterceptScope::Cgroup, "只几个程序"),
+        ] {
+            if scope == option {
+                scope_row = scope_row.push(pixel_button(
+                    label,
+                    ButtonKind::Primary,
+                    Some(Message::InterceptSet(option)),
+                    p(DEV_TEXT),
+                ));
+            } else {
+                scope_row = scope_row.push(pixel_button(
+                    label,
+                    ButtonKind::Secondary,
+                    Some(Message::InterceptSet(option)),
+                    p(DEV_TEXT),
+                ));
+            }
+
+            scope_row = scope_row.push(Space::with_width(Length::Fixed(p(8.0))));
+        }
 
         body = body.push(scope_row);
+        body = body.push(Space::with_height(Length::Fixed(p(4.0))));
 
         match scope {
             InterceptScope::All => {
                 body = body.push(
-                    text("规则决定谁走代理、谁直连；不在规则里的照旧直连".to_string())
+                    text("这台机器上所有程序都被管，规则决定谁走代理、谁直连".to_string())
+                        .size(p(DEV_TEXT))
+                        .style(TextKind::Muted),
+                );
+                body = body.push(
+                    text("例外：以 root 身份跑的程序（比如系统更新、sudo 起的命令）不拦".to_string())
                         .size(p(DEV_TEXT))
                         .style(TextKind::Muted),
                 );
             }
             InterceptScope::Cgroup => {
                 let mut group = column![
-                    text("下面的程序才会被接管，别的完全不受影响".to_string())
+                    text("只有下面这个框里加进去的程序被管，别的程序完全不受影响".to_string())
                         .size(p(DEV_TEXT))
                         .style(TextKind::Muted),
                     Space::with_height(Length::Fixed(p(6.0))),
