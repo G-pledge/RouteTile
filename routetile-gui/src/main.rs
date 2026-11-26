@@ -179,12 +179,10 @@ impl RouteTileGui {
             button(text("[STOP]").size(14))
                 .on_press(Message::StopDaemon)
                 .padding(8)
-                .style(|theme, status| theme::pixel_button_style(theme, status))
         } else {
             button(text("[START]").size(14))
                 .on_press(Message::StartDaemon)
                 .padding(8)
-                .style(|theme, status| theme::pixel_button_style(theme, status))
         };
 
         let proxy_count = self.config.as_ref().map(|c| c.proxies.len()).unwrap_or(0);
@@ -267,14 +265,10 @@ impl RouteTileGui {
 fn tab_button<'a>(label: &'a str, tab: Tab, current: Tab) -> Element<'a, Message> {
     let is_active = tab == current;
     
-    let btn = button(text(label).size(14))
+    button(text(label).size(14))
         .on_press(Message::TabSelected(tab))
         .padding(8)
-        .style(move |theme, status| {
-            theme::pixel_button_style(theme, status)
-        });
-
-    btn.into()
+        .into()
 }
 
 async fn load_config() -> Result<Config, String> {
