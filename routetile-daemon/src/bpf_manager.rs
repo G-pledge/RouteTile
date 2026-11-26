@@ -130,10 +130,14 @@ fn parse_event(buf: &BytesMut) -> Option<ConnectionInfo> {
         addr & 0xFF
     );
 
+    let info = crate::proc_lookup::process_info(pid);
+
     Some(ConnectionInfo {
         destination,
         port,
         pid,
+        process: info.as_ref().map(|info| info.name.clone()),
+        exe: info.and_then(|info| info.exe),
         protocol: if protocol == 6 {
             Protocol::Tcp
         } else {

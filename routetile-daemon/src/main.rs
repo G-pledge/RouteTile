@@ -1,6 +1,7 @@
 mod bpf_manager;
 mod firewall;
 mod ipc_server;
+mod proc_lookup;
 mod proxy_handler;
 mod relay;
 mod sniff;
@@ -115,6 +116,7 @@ async fn main() -> Result<()> {
         Arc::clone(&recent),
         args.relay_port,
         std::time::Duration::from_millis(args.sniff_ms),
+        args.cgroup.clone(),
     );
 
     // 界面点「停止服务」时用它叫醒主循环

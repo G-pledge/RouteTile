@@ -249,6 +249,10 @@ fn match_pattern_toml(pattern: &MatchPattern) -> String {
         MatchPattern::PortRange(start, end) => {
             format!("{{ PortRange = [{}, {}] }}", start, end)
         }
+        MatchPattern::Process(name) => format!("{{ Process = \"{}\" }}", escape_str(name)),
+        MatchPattern::HostGlob(pattern) => {
+            format!("{{ HostGlob = \"{}\" }}", escape_str(pattern))
+        }
     }
 }
 
@@ -339,6 +343,29 @@ mod tests {
         assert!(parsed.rules.is_empty());
         assert_eq!(parsed.default_action, ProxyAction::Direct);
         assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn 程序和主机通配条件也能原样写回去() {
+        let mut config = Config::default();
+        config.rules.push(Rule {
+            name: Some("浏览器".into()),
+            matches: vec![
+                MatchPattern::Process("chrome".into()),
+                MatchPattern::HostGlob("*.example.com".into()),
+            ],
+            action: RuleAction::Simple("Direct".into()),
+        });
+
+        let document = config.to_document();
+        assert!(document.contains("Process = \"chrome\""), "写出来的文件里没有程序条件:\n{document}");
+        assert!(document.contains("HostGlob = \"*.example.com\""));
+
+        let parsed: Config = toml::from_str(&document).expect("回读失败");
+        assert_eq!(
+            format!("{:?}", config.rules[0].matches),
+            format!("{:?}", parsed.rules[0].matches)
+        );
     }
 
     #[test]

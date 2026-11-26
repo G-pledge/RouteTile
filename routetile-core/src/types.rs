@@ -10,6 +10,12 @@ pub struct ConnectionInfo {
     pub port: u16,
     /// 源进程 PID
     pub pid: u32,
+    /// 源进程名（/proc/<pid>/comm）
+    #[serde(default)]
+    pub process: Option<String>,
+    /// 源程序的可执行文件全路径（/proc/<pid>/exe）
+    #[serde(default)]
+    pub exe: Option<String>,
     /// 协议类型
     pub protocol: Protocol,
 }
@@ -72,6 +78,13 @@ pub enum MatchPattern {
     Port(u16),
     /// 端口范围
     PortRange(u16, u16),
+    /// 进程名或程序路径（大小写不敏感，支持 * 和 ? 通配）
+    ///
+    /// 对应 Proxifier 规则里的「应用程序」那一列：`chrome`、`*chrome*`、
+    /// `/usr/bin/curl` 都算。
+    Process(String),
+    /// 目标主机通配（`192.168.*`、`*.example.com`、`google.*`）
+    HostGlob(String),
 }
 
 /// 一条已经处理过的连接记录（给图形界面展示用）。

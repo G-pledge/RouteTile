@@ -35,6 +35,8 @@ anyhow = "1.0"
 thiserror = "1.0"
 # IP 地址处理
 ipnet = { version = "2.9", features = ["serde"] }
+# 取当前用户等底层信息
+libc = "0.2"
 # BPF
 aya = { version = "0.12", features = ["async_tokio"] }
 aya-log = "0.2"

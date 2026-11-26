@@ -6,6 +6,7 @@
 //! 3. 查规则引擎拿到动作（直连 / 走代理 / 拒绝）
 //! 4. 建上游连接，双向搬运字节
 
+use crate::proc_lookup;
 use crate::proxy_handler::{self, Target};
 use crate::sniff::{self, Sniffed};
 use crate::stats::{Recent, SharedStats};
@@ -14,6 +15,7 @@ use routetile_core::types::ConnectionInfo;
 use routetile_core::{ConnectionRecord, Protocol, ProxyAction, RuleEngine};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -27,6 +29,8 @@ pub struct Relay {
     port: u16,
     /// 嗅探最多等多久
     sniff_budget: Duration,
+    /// 路由组路径（要查连接归属哪个程序时用）
+    cgroup: PathBuf,
 }
 
 impl Relay {
@@ -36,6 +40,7 @@ impl Relay {
         recent: Arc<Recent>,
         port: u16,
         sniff_budget: Duration,
+        cgroup: PathBuf,
     ) -> Self {
         Self {
             engine,
@@ -43,6 +48,7 @@ impl Relay {
             recent,
             port,
             sniff_budget,
+            cgroup,
         }
     }
 
@@ -93,12 +99,13 @@ impl Relay {
     ///
     /// 拆出来是为了能直接测：测试里不需要真的装 nftables 规则。
     pub async fn handle_orig(&self, client: TcpStream, orig: SocketAddr) -> Result<()> {
-        // 只有配置里存在域名规则时才值得花时间嗅探
-        let needs_domain = self
+        // 只有配置里存在域名规则时才值得花时间嗅探；
+        // 只有配置里存在进程规则时才值得去查连接的归属进程
+        let (needs_domain, needs_process) = self
             .engine
             .read()
-            .map(|engine| engine.uses_domain_rules())
-            .unwrap_or(false);
+            .map(|engine| (engine.uses_domain_rules(), engine.uses_process_rules()))
+            .unwrap_or((false, false));
 
         let host = if needs_domain {
             match sniff::sniff_host(&client, orig.port(), self.sniff_budget).await {
@@ -117,11 +124,38 @@ impl Relay {
             None => proxy_handler::ip_target(orig.ip(), orig.port()),
         };
 
+        // 重定向过来的连接，客户端地址是 127.0.0.1:<原端口>，端口没变，
+        // 所以能反查出是哪个程序发起的
+        let owner = if needs_process {
+            let port = client.local_addr().map(|addr| addr.port()).unwrap_or(0);
+            let candidates = proc_lookup::cgroup_pids(&self.cgroup);
+            proc_lookup::owner_of_local_port(port, &candidates)
+        } else {
+            None
+        };
+
+        let (pid, process, exe) = match owner.and_then(proc_lookup::process_info) {
+            Some(info) => {
+                let pid = owner.unwrap_or(0);
+                (pid, Some(info.name), info.exe)
+            }
+            None => (0, None, None),
+        };
+
+        if needs_process && pid == 0 {
+            debug!(
+                "查不到 {}:{} 的归属进程，带「程序」条件的规则不会命中",
+                dest.host(),
+                dest.port()
+            );
+        }
+
         let conn = ConnectionInfo {
             destination: dest.host(),
             port: orig.port(),
-            // 内核钩子看到的是原始连接，中继这边只能尽力；不猜 PID
-            pid: 0,
+            pid,
+            process,
+            exe,
             protocol: Protocol::Tcp,
         };
 
@@ -302,6 +336,7 @@ mod tests {
             Recent::shared(),
             0,
             Duration::from_millis(30),
+            PathBuf::from("/sys/fs/cgroup/routetile"),
         ));
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

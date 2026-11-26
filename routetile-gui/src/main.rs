@@ -209,9 +209,11 @@ impl ProxyForm {
 /// 匹配条件的类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchKind {
+    Process,
     Domain,
     DomainSuffix,
     DomainKeyword,
+    HostGlob,
     IpCidr,
     Port,
     PortRange,
@@ -220,9 +222,11 @@ enum MatchKind {
 impl MatchKind {
     fn label(self) -> &'static str {
         match self {
+            MatchKind::Process => "程序",
             MatchKind::Domain => "精确域名",
             MatchKind::DomainSuffix => "域名后缀",
             MatchKind::DomainKeyword => "域名关键词",
+            MatchKind::HostGlob => "主机通配",
             MatchKind::IpCidr => "IP 网段",
             MatchKind::Port => "端口",
             MatchKind::PortRange => "端口段",
@@ -231,10 +235,12 @@ impl MatchKind {
 
     fn hint(self) -> &'static str {
         match self {
+            MatchKind::Process => "chrome 或 */firefox",
             MatchKind::Domain => "example.com",
             MatchKind::DomainSuffix => "github.com",
             MatchKind::DomainKeyword => "ads",
-            MatchKind::IpCidr => "10.0.0.0/8",
+            MatchKind::HostGlob => "192.168.* 或 *.example.com",
+            MatchKind::IpCidr => "10.0.0.0/8 或 1.2.3.4",
             MatchKind::Port => "443",
             MatchKind::PortRange => "80-90",
         }
@@ -242,12 +248,14 @@ impl MatchKind {
 
     fn next(self) -> Self {
         match self {
+            MatchKind::Process => MatchKind::Domain,
             MatchKind::Domain => MatchKind::DomainSuffix,
             MatchKind::DomainSuffix => MatchKind::DomainKeyword,
-            MatchKind::DomainKeyword => MatchKind::IpCidr,
+            MatchKind::DomainKeyword => MatchKind::HostGlob,
+            MatchKind::HostGlob => MatchKind::IpCidr,
             MatchKind::IpCidr => MatchKind::Port,
             MatchKind::Port => MatchKind::PortRange,
-            MatchKind::PortRange => MatchKind::Domain,
+            MatchKind::PortRange => MatchKind::Process,
         }
     }
 
@@ -259,13 +267,27 @@ impl MatchKind {
         }
 
         match self {
+            MatchKind::Process => Ok(MatchPattern::Process(value.to_string())),
+            MatchKind::HostGlob => Ok(MatchPattern::HostGlob(value.to_string())),
             MatchKind::Domain => Ok(MatchPattern::Domain(value.to_string())),
             MatchKind::DomainSuffix => Ok(MatchPattern::DomainSuffix(value.to_string())),
             MatchKind::DomainKeyword => Ok(MatchPattern::DomainKeyword(value.to_string())),
+            // 直接写单个 IP 也认（当成 /32、/128），省得让人非得记住写网段
             MatchKind::IpCidr => value
                 .parse::<ipnet::IpNet>()
+                .or_else(|_| {
+                    value.parse::<std::net::IpAddr>().map(|ip| {
+                        match ip {
+                            std::net::IpAddr::V4(v4) => ipnet::IpNet::new(v4.into(), 32),
+                            std::net::IpAddr::V6(v6) => ipnet::IpNet::new(v6.into(), 128),
+                        }
+                        .expect("单个地址一定是合法网段")
+                    })
+                })
                 .map(MatchPattern::IpCidr)
-                .map_err(|_| format!("网段「{}」不对，要写成 10.0.0.0/8 这种", value)),
+                .map_err(|_| {
+                    format!("地址「{}」不对,要写成 10.0.0.0/8 或 1.2.3.4 这种", value)
+                }),
             MatchKind::Port => value
                 .parse::<u16>()
                 .map(MatchPattern::Port)
@@ -371,6 +393,8 @@ impl RuleForm {
                 .matches
                 .iter()
                 .map(|pattern| match pattern {
+                    MatchPattern::Process(v) => MatchRow { kind: MatchKind::Process, value: v.clone() },
+                    MatchPattern::HostGlob(v) => MatchRow { kind: MatchKind::HostGlob, value: v.clone() },
                     MatchPattern::Domain(v) => MatchRow { kind: MatchKind::Domain, value: v.clone() },
                     MatchPattern::DomainSuffix(v) => MatchRow { kind: MatchKind::DomainSuffix, value: v.clone() },
                     MatchPattern::DomainKeyword(v) => MatchRow { kind: MatchKind::DomainKeyword, value: v.clone() },
@@ -474,6 +498,8 @@ struct App {
     cgroup_procs: Vec<u32>,
     /// 「把程序放进路由组」输入框内容
     pid_input: String,
+    /// 正在运行的程序名（规则表单里点一下就填上）
+    process_names: Vec<String>,
     connections: Vec<ConnectionRecord>,
     ipc: IpcClient,
     socket_path: String,
@@ -510,6 +536,7 @@ impl Application for App {
                     .or_else(|| (initial_form() == Some(Tab::Rules)).then(RuleForm::blank)),
                 cgroup_procs: Vec::new(),
                 pid_input: String::new(),
+                process_names: Vec::new(),
                 connections: Vec::new(),
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
@@ -1063,6 +1090,10 @@ impl Application for App {
                 );
             }
             Message::Tick => {
+                if self.rule_form.is_some() {
+                    self.process_names = running_process_names(8);
+                }
+
                 if self.status.running {
                     self.cgroup_procs = read_cgroup_pids(&self.cgroup_path());
                 } else {
@@ -1697,7 +1728,7 @@ impl App {
         ];
 
         if let Some(form) = &self.rule_form {
-            list = list.push(rule_form_view(form, &config.proxies, size));
+            list = list.push(rule_form_view(form, &config.proxies, &self.process_names, size));
             list = list.push(Space::with_height(Length::Fixed(gap)));
         }
 
@@ -1806,6 +1837,8 @@ impl App {
             row![
                 text("目标").size(small).style(TextKind::Muted),
                 Space::with_width(Length::Fill),
+                text("程序").size(small).style(TextKind::Muted),
+                Space::with_width(Length::Fixed(gap)),
                 text("命中规则").size(small).style(TextKind::Muted),
                 Space::with_width(Length::Fixed(gap)),
                 text("动作").size(small).style(TextKind::Muted),
@@ -1817,6 +1850,12 @@ impl App {
         for record in self.connections.iter().rev() {
             let target = format!("{}:{}", record.info.destination, record.info.port);
             let rule = record.rule_name.clone().unwrap_or_else(|| "默认".to_string());
+            // 拿不到归属进程时显示问号，别让人以为规则里的程序条件生效了
+            let process = record
+                .info
+                .process
+                .clone()
+                .unwrap_or_else(|| "?".to_string());
             let action_kind = if record.action.contains("拒绝") {
                 TextKind::Red
             } else if record.action.contains("代理") {
@@ -1830,6 +1869,8 @@ impl App {
                     row![
                         text(target).size(small).style(TextKind::Gold),
                         Space::with_width(Length::Fill),
+                        text(process).size(small).style(TextKind::Muted),
+                        Space::with_width(Length::Fixed(gap)),
                         text(rule).size(small).style(TextKind::Muted),
                         Space::with_width(Length::Fixed(gap)),
                         text(record.action.clone()).size(small).style(action_kind),
@@ -2017,7 +2058,12 @@ fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
         .into()
 }
 
-fn rule_form_view(form: &RuleForm, proxies: &[NamedProxy], size: f32) -> El<'static> {
+fn rule_form_view(
+    form: &RuleForm,
+    proxies: &[NamedProxy],
+    processes: &[String],
+    size: f32,
+) -> El<'static> {
     let title = if form.editing.is_some() {
         "编辑规则"
     } else {
@@ -2065,6 +2111,35 @@ fn rule_form_view(form: &RuleForm, proxies: &[NamedProxy], size: f32) -> El<'sta
             ]
             .align_items(iced::Alignment::Center),
         );
+
+        // 填「程序」这一行时，直接把正在跑的程序列出来点选，省得去打名字
+        if row.kind == MatchKind::Process && !processes.is_empty() {
+            body = body.push(
+                text("点一个直接填上（只列你自己跑着的程序）".to_string())
+                    .size(size)
+                    .style(TextKind::Muted),
+            );
+
+            // 一行最多放四个，放不下就换行，免得横向撑破面板
+            for chunk in processes.chunks(4) {
+                let mut chips = row![].align_items(iced::Alignment::Center);
+
+                for (position, name) in chunk.iter().enumerate() {
+                    if position > 0 {
+                        chips = chips.push(Space::with_width(Length::Fixed(size * 0.3)));
+                    }
+
+                    chips = chips.push(pixel_button(
+                        name.clone(),
+                        ButtonKind::Secondary,
+                        Some(Message::RuleFormRowValue(idx, name.clone())),
+                        size,
+                    ));
+                }
+
+                body = body.push(chips);
+            }
+        }
     }
 
     body = body.push(pixel_button(
@@ -2156,6 +2231,72 @@ fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAc
             }
         }
     }
+}
+
+/// 正在运行的程序名，给规则表单点选用。
+///
+/// 只挑当前用户跑着的（内核线程和系统服务列出来也没法配），
+/// 并且按「同名进程有几个」排序 —— 浏览器这种多进程程序会自己冒到前面。
+fn running_process_names(limit: usize) -> Vec<String> {
+    use std::collections::HashMap;
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+
+    let my_uid = unsafe { libc::geteuid() };
+
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|text| text.parse::<u32>().ok())
+            .is_none()
+        {
+            continue;
+        }
+
+        // 没有 exe 的多半是内核线程
+        if std::fs::read_link(entry.path().join("exe")).is_err() {
+            continue;
+        }
+
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+
+        let uid = status
+            .lines()
+            .find(|line| line.starts_with("Uid:"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|text| text.parse::<u32>().ok());
+
+        if uid != Some(my_uid) {
+            continue;
+        }
+
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+
+        let name = comm.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+
+        *counts.entry(name).or_insert(0) += 1;
+    }
+
+    let mut names: Vec<(String, usize)> = counts.into_iter().collect();
+    names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    names
+        .into_iter()
+        .take(limit)
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// 读路由组里的进程号。
@@ -2405,6 +2546,8 @@ fn describe_proxy_action(action: &ProxyAction) -> String {
 
 fn describe_match(pattern: &MatchPattern) -> String {
     match pattern {
+        MatchPattern::Process(p) => format!("程序={}", p),
+        MatchPattern::HostGlob(g) => format!("主机={}", g),
         MatchPattern::Domain(d) => format!("域名={}", d),
         MatchPattern::DomainSuffix(d) => format!("后缀={}", d),
         MatchPattern::DomainKeyword(d) => format!("关键词={}", d),
@@ -2453,6 +2596,8 @@ fn prefilled_rule_form() -> Option<RuleForm> {
                 let kind = match kind.trim() {
                     "精确域名" | "Domain" => MatchKind::Domain,
                     "域名关键词" | "DomainKeyword" => MatchKind::DomainKeyword,
+                    "程序" | "Process" => MatchKind::Process,
+                    "主机通配" | "HostGlob" => MatchKind::HostGlob,
                     "网段" | "IpCidr" => MatchKind::IpCidr,
                     "端口" | "Port" => MatchKind::Port,
                     "端口段" | "PortRange" => MatchKind::PortRange,
@@ -2809,6 +2954,19 @@ mod tests {
     }
 
     #[test]
+    fn 网段行也能写单个_ip() {
+        assert_eq!(
+            format!("{:?}", MatchKind::IpCidr.build("1.2.3.4").unwrap()),
+            "IpCidr(1.2.3.4/32)"
+        );
+        assert_eq!(
+            format!("{:?}", MatchKind::IpCidr.build("10.0.0.0/8").unwrap()),
+            "IpCidr(10.0.0.0/8)"
+        );
+        assert!(MatchKind::IpCidr.build("不是地址").is_err());
+    }
+
+    #[test]
     fn 进程号直接认_名字要能搜到() {
         assert_eq!(resolve_pids("1234").unwrap(), vec![1234]);
 
@@ -2907,7 +3065,10 @@ mod tests {
         config.proxies.push(proxy("local", "127.0.0.1:7897", ProxyKind::Http));
         config.rules.push(Rule {
             name: Some("测试".into()),
-            matches: vec![MatchPattern::DomainSuffix("github.com".into())],
+            matches: vec![
+                MatchPattern::DomainSuffix("github.com".into()),
+                MatchPattern::Process("*firefox*".into()),
+            ],
             action: RuleAction::Proxy { Proxy: "local".into() },
         });
 
