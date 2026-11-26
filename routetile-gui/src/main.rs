@@ -1472,12 +1472,15 @@ impl App {
         // 路由组：只有组里的进程会被接管，别的照旧直连
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
         let mut group = column![
-            text("把程序放进路由组（不在组里的进程一律不受影响）".to_string())
+            text("要接管的程序".to_string())
+                .size(p(DEV_TEXT))
+                .style(TextKind::Gold),
+            text("只接管放进来的程序,其它程序一点都不受影响".to_string())
                 .size(p(DEV_TEXT))
                 .style(TextKind::Muted),
             Space::with_height(Length::Fixed(p(6.0))),
             row![
-                text_input("进程号，或者进程名（如 chrome）", &self.pid_input)
+                text_input("填进程号(如 2481)或程序名(如 chrome)", &self.pid_input)
                     .size(p(DEV_TEXT))
                     .padding(p(DEV_TEXT) * 0.35)
                     .width(Length::Fill)
@@ -1492,9 +1495,11 @@ impl App {
             ]
             .align_items(iced::Alignment::Center),
             Space::with_height(Length::Fixed(p(6.0))),
+            text(format!("已经在管的程序:{} 个", self.cgroup_procs.len()))
+                .size(p(DEV_TEXT))
+                .style(TextKind::Muted),
             text(format!(
-                "组里现在有 {} 个进程 · {}",
-                self.cgroup_procs.len(),
+                "({} 里的成员才会被接管)",
                 self.cgroup_path()
             ))
             .size(p(DEV_TEXT))
@@ -1504,7 +1509,7 @@ impl App {
         if running && self.cgroup_procs.is_empty() {
             group = group.push(Space::with_height(Length::Fixed(p(4.0))));
             group = group.push(
-                text("组里 0 个进程：现在任何流量都不会被代理，浏览器也要放进来".to_string())
+                text("现在一个都没管:浏览器要写进来才会走代理".to_string())
                     .size(p(DEV_TEXT))
                     .style(TextKind::Red),
             );
