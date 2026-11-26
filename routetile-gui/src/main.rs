@@ -2,13 +2,13 @@ mod ipc;
 mod theme;
 
 use iced::{
-    widget::{button, column, container, row, scrollable, text, Button},
+    widget::{button, column, container, row, scrollable, text},
     Application, Command, Element, Length, Settings, Theme, Size, Font,
 };
 use routetile_core::Config;
-use ipc::{IpcClient, IpcMessage};
+use ipc::IpcClient;
 
-// 使用系统等宽字体（暂时用这个，真正的像素字体需要额外下载）
+// 使用系统等宽字体
 const PIXEL_FONT: Font = Font::MONOSPACE;
 
 pub fn main() -> iced::Result {
