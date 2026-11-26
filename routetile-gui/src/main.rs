@@ -2,15 +2,17 @@ mod dpi;
 mod ipc;
 mod theme;
 
-use iced::widget::{button, column, container, row, scrollable, text, Space};
+use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
 use iced::{
     clipboard, Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
 };
-use routetile_core::config::RuleAction;
-use routetile_core::types::{ConnectionRecord, MatchPattern, ProxyAction};
+use routetile_core::config::{NamedProxy, Rule, RuleAction};
+use routetile_core::types::{
+    ConnectionRecord, MatchPattern, ProxyAction, ProxyAuth, ProxyTarget, ProxyType,
+};
 use routetile_core::Config;
+use std::net::SocketAddr;
 
 use ipc::{IpcClient, Status};
 use theme::{ButtonKind, PanelKind, Pixel, TextKind};
@@ -58,11 +60,357 @@ enum Message {
     ConnectionsUpdate(Result<Vec<ConnectionRecord>, String>),
     ReloadFinished(Result<String, String>),
     Tick,
+
+    // 代理服务器增删改
+    ProxyNew,
+    ProxyEdit(usize),
+    ProxyDelete(usize),
+    ProxyFormName(String),
+    ProxyFormAddr(String),
+    ProxyFormKindCycled,
+    ProxyFormUser(String),
+    ProxyFormPass(String),
+    ProxyFormSubmit,
+    ProxyFormCancel,
+
+    // 规则增删改
+    RuleNew,
+    RuleEdit(usize),
+    RuleDelete(usize),
+    RuleMove(usize, i32),
+    RuleFormName(String),
+    RuleFormActionCycled,
+    RuleFormProxyCycled,
+    RuleFormRowKindCycled(usize),
+    RuleFormRowValue(usize, String),
+    RuleFormRowAdded,
+    RuleFormRowRemoved(usize),
+    RuleFormSubmit,
+    RuleFormCancel,
+    DefaultActionCycled,
+
+    // 写盘结果
+    SaveDone(Result<String, String>),
+}
+
+/// 代理类型（表单里用，点一下切换）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyKind {
+    Http,
+    Socks5,
+}
+
+impl ProxyKind {
+    fn label(self) -> &'static str {
+        match self {
+            ProxyKind::Http => "Http",
+            ProxyKind::Socks5 => "Socks5",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            ProxyKind::Http => ProxyKind::Socks5,
+            ProxyKind::Socks5 => ProxyKind::Http,
+        }
+    }
+
+    fn to_type(self) -> ProxyType {
+        match self {
+            ProxyKind::Http => ProxyType::Http,
+            ProxyKind::Socks5 => ProxyType::Socks5,
+        }
+    }
+
+    fn from_type(proxy_type: ProxyType) -> Self {
+        match proxy_type {
+            ProxyType::Http => ProxyKind::Http,
+            ProxyType::Socks5 => ProxyKind::Socks5,
+        }
+    }
+}
+
+/// 新增/编辑代理服务器的表单。
+#[derive(Debug, Clone)]
+struct ProxyForm {
+    /// Some(下标) 表示在改已有的，None 表示新增
+    editing: Option<usize>,
+    name: String,
+    addr: String,
+    kind: ProxyKind,
+    user: String,
+    pass: String,
+    error: Option<String>,
+}
+
+impl ProxyForm {
+    fn blank() -> Self {
+        Self {
+            editing: None,
+            name: String::new(),
+            addr: String::new(),
+            kind: ProxyKind::Http,
+            user: String::new(),
+            pass: String::new(),
+            error: None,
+        }
+    }
+
+    fn from_proxy(index: usize, proxy: &NamedProxy) -> Self {
+        Self {
+            editing: Some(index),
+            name: proxy.name.clone(),
+            addr: proxy.addr.to_string(),
+            kind: ProxyKind::from_type(proxy.proxy_type),
+            user: proxy.auth.as_ref().map(|a| a.username.clone()).unwrap_or_default(),
+            pass: proxy.auth.as_ref().map(|a| a.password.clone()).unwrap_or_default(),
+            error: None,
+        }
+    }
+
+    /// 校验并组装成配置里的代理条目。
+    fn build(&self) -> Result<NamedProxy, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("名字不能空着，界面上要按名字引用它".to_string());
+        }
+
+        let addr: SocketAddr = self
+            .addr
+            .trim()
+            .parse()
+            .map_err(|_| format!("地址「{}」不对，要写成 IP:端口，比如 127.0.0.1:7897", self.addr.trim()))?;
+
+        let auth = if self.user.trim().is_empty() && self.pass.trim().is_empty() {
+            None
+        } else {
+            Some(ProxyAuth {
+                username: self.user.trim().to_string(),
+                password: self.pass.trim().to_string(),
+            })
+        };
+
+        Ok(NamedProxy {
+            name: name.to_string(),
+            addr,
+            proxy_type: self.kind.to_type(),
+            auth,
+        })
+    }
+}
+
+/// 匹配条件的类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchKind {
+    Domain,
+    DomainSuffix,
+    DomainKeyword,
+    IpCidr,
+    Port,
+    PortRange,
+}
+
+impl MatchKind {
+    fn label(self) -> &'static str {
+        match self {
+            MatchKind::Domain => "精确域名",
+            MatchKind::DomainSuffix => "域名后缀",
+            MatchKind::DomainKeyword => "域名关键词",
+            MatchKind::IpCidr => "IP 网段",
+            MatchKind::Port => "端口",
+            MatchKind::PortRange => "端口段",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            MatchKind::Domain => "example.com",
+            MatchKind::DomainSuffix => "github.com",
+            MatchKind::DomainKeyword => "ads",
+            MatchKind::IpCidr => "10.0.0.0/8",
+            MatchKind::Port => "443",
+            MatchKind::PortRange => "80-90",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            MatchKind::Domain => MatchKind::DomainSuffix,
+            MatchKind::DomainSuffix => MatchKind::DomainKeyword,
+            MatchKind::DomainKeyword => MatchKind::IpCidr,
+            MatchKind::IpCidr => MatchKind::Port,
+            MatchKind::Port => MatchKind::PortRange,
+            MatchKind::PortRange => MatchKind::Domain,
+        }
+    }
+
+    /// 把界面上的文字变成配置里的匹配条件。
+    fn build(self, raw: &str) -> Result<MatchPattern, String> {
+        let value = raw.trim();
+        if value.is_empty() {
+            return Err(format!("{} 这一行的值空着", self.label()));
+        }
+
+        match self {
+            MatchKind::Domain => Ok(MatchPattern::Domain(value.to_string())),
+            MatchKind::DomainSuffix => Ok(MatchPattern::DomainSuffix(value.to_string())),
+            MatchKind::DomainKeyword => Ok(MatchPattern::DomainKeyword(value.to_string())),
+            MatchKind::IpCidr => value
+                .parse::<ipnet::IpNet>()
+                .map(MatchPattern::IpCidr)
+                .map_err(|_| format!("网段「{}」不对，要写成 10.0.0.0/8 这种", value)),
+            MatchKind::Port => value
+                .parse::<u16>()
+                .map(MatchPattern::Port)
+                .map_err(|_| format!("端口「{}」不对，要写 1-65535 的数字", value)),
+            MatchKind::PortRange => {
+                let (start, end) = value
+                    .split_once('-')
+                    .ok_or_else(|| format!("端口段「{}」不对，要写成 80-90", value))?;
+                let start = start
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| format!("端口段起点「{}」不对", start.trim()))?;
+                let end = end
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| format!("端口段终点「{}」不对", end.trim()))?;
+                if start > end {
+                    return Err(format!("端口段「{}」起点比终点大", value));
+                }
+                Ok(MatchPattern::PortRange(start, end))
+            }
+        }
+    }
+}
+
+/// 一行匹配条件（界面表单）。
+#[derive(Debug, Clone)]
+struct MatchRow {
+    kind: MatchKind,
+    value: String,
+}
+
+/// 规则命中后的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Direct,
+    Reject,
+    Proxy,
+}
+
+impl ActionKind {
+    fn label(self) -> &'static str {
+        match self {
+            ActionKind::Direct => "直连",
+            ActionKind::Reject => "拒绝",
+            ActionKind::Proxy => "走代理",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            ActionKind::Direct => ActionKind::Reject,
+            ActionKind::Reject => ActionKind::Proxy,
+            ActionKind::Proxy => ActionKind::Direct,
+        }
+    }
+}
+
+/// 新增/编辑规则的表单。
+#[derive(Debug, Clone)]
+struct RuleForm {
+    editing: Option<usize>,
+    name: String,
+    rows: Vec<MatchRow>,
+    action: ActionKind,
+    /// 「走代理」时选中的代理下标
+    proxy: usize,
+    error: Option<String>,
+}
+
+impl RuleForm {
+    fn blank() -> Self {
+        Self {
+            editing: None,
+            name: String::new(),
+            rows: vec![MatchRow {
+                kind: MatchKind::DomainSuffix,
+                value: String::new(),
+            }],
+            action: ActionKind::Proxy,
+            proxy: 0,
+            error: None,
+        }
+    }
+
+    fn from_rule(index: usize, rule: &Rule, proxies: &[NamedProxy]) -> Self {
+        let (action, proxy) = match &rule.action {
+            RuleAction::Simple(s) if s == "Reject" => (ActionKind::Reject, 0),
+            RuleAction::Simple(_) => (ActionKind::Direct, 0),
+            RuleAction::Proxy { Proxy } => {
+                let idx = proxies.iter().position(|p| p.name == *Proxy).unwrap_or(0);
+                (ActionKind::Proxy, idx)
+            }
+        };
+
+        Self {
+            editing: Some(index),
+            name: rule.name.clone().unwrap_or_default(),
+            rows: rule
+                .matches
+                .iter()
+                .map(|pattern| match pattern {
+                    MatchPattern::Domain(v) => MatchRow { kind: MatchKind::Domain, value: v.clone() },
+                    MatchPattern::DomainSuffix(v) => MatchRow { kind: MatchKind::DomainSuffix, value: v.clone() },
+                    MatchPattern::DomainKeyword(v) => MatchRow { kind: MatchKind::DomainKeyword, value: v.clone() },
+                    MatchPattern::IpCidr(v) => MatchRow { kind: MatchKind::IpCidr, value: v.to_string() },
+                    MatchPattern::Port(v) => MatchRow { kind: MatchKind::Port, value: v.to_string() },
+                    MatchPattern::PortRange(a, b) => MatchRow { kind: MatchKind::PortRange, value: format!("{}-{}", a, b) },
+                })
+                .collect(),
+            action,
+            proxy,
+            error: None,
+        }
+    }
+
+    fn build(&self, proxies: &[NamedProxy]) -> Result<Rule, String> {
+        if self.rows.is_empty() {
+            return Err("至少要有一条匹配条件".to_string());
+        }
+
+        let mut matches = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            matches.push(row.kind.build(&row.value)?);
+        }
+
+        let action = match self.action {
+            ActionKind::Direct => RuleAction::Simple("Direct".to_string()),
+            ActionKind::Reject => RuleAction::Simple("Reject".to_string()),
+            ActionKind::Proxy => {
+                let proxy = proxies
+                    .get(self.proxy)
+                    .ok_or_else(|| "还没有代理服务器可选，先去「代理」页加一个".to_string())?;
+                RuleAction::Proxy {
+                    Proxy: proxy.name.clone(),
+                }
+            }
+        };
+
+        let name = self.name.trim();
+        Ok(Rule {
+            name: if name.is_empty() { None } else { Some(name.to_string()) },
+            matches,
+            action,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Dashboard,
+    Proxies,
     Rules,
     Connections,
     Logs,
@@ -72,6 +420,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::Dashboard => "仪表盘",
+            Tab::Proxies => "代理",
             Tab::Rules => "规则表",
             Tab::Connections => "连接",
             Tab::Logs => "日志",
@@ -98,6 +447,10 @@ struct App {
     auto_stop_done: bool,
     /// 自测用的自动启动已经触发过
     auto_start_done: bool,
+    /// 正在编辑的代理表单（None 表示没打开）
+    proxy_form: Option<ProxyForm>,
+    /// 正在编辑的规则表单
+    rule_form: Option<RuleForm>,
     connections: Vec<ConnectionRecord>,
     ipc: IpcClient,
     socket_path: String,
@@ -125,6 +478,8 @@ impl Application for App {
                 started_at: std::time::Instant::now(),
                 auto_stop_done: false,
                 auto_start_done: false,
+                proxy_form: (initial_form() == Some(Tab::Proxies)).then(ProxyForm::blank),
+                rule_form: (initial_form() == Some(Tab::Rules)).then(RuleForm::blank),
                 connections: Vec::new(),
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
@@ -246,6 +601,296 @@ impl Application for App {
                     }
                 }
             }
+            // ---------- 代理服务器增删改 ----------
+            Message::ProxyNew => {
+                self.proxy_form = Some(ProxyForm::blank());
+                self.tab = Tab::Proxies;
+            }
+            Message::ProxyEdit(index) => {
+                if let Some(proxy) = self.config.as_ref().and_then(|c| c.proxies.get(index)) {
+                    self.proxy_form = Some(ProxyForm::from_proxy(index, proxy));
+                    self.tab = Tab::Proxies;
+                }
+            }
+            Message::ProxyDelete(index) => {
+                let Some(config) = self.config.as_ref() else {
+                    return Command::none();
+                };
+                let Some(proxy) = config.proxies.get(index) else {
+                    return Command::none();
+                };
+
+                // 规则里还在引用它就不能删，否则配置会直接不合法
+                let name = proxy.name.clone();
+                let used_by: Vec<String> = config
+                    .rules
+                    .iter()
+                    .filter(|rule| matches!(&rule.action, RuleAction::Proxy { Proxy } if *Proxy == name))
+                    .map(|rule| rule.name.clone().unwrap_or_else(|| "未命名规则".to_string()))
+                    .collect();
+
+                if !used_by.is_empty() {
+                    self.notice = Some((
+                        format!("「{}」还被这些规则用着，先改规则：{}", name, used_by.join("、")),
+                        TextKind::Red,
+                    ));
+                    return Command::none();
+                }
+
+                if let Some(config) = self.config.as_mut() {
+                    config.proxies.remove(index);
+                }
+                self.log("CONF", &format!("已删除代理 {}", name));
+                return self.save_config_now();
+            }
+            Message::ProxyFormName(value) => {
+                if let Some(form) = self.proxy_form.as_mut() {
+                    form.name = value;
+                }
+            }
+            Message::ProxyFormAddr(value) => {
+                if let Some(form) = self.proxy_form.as_mut() {
+                    form.addr = value;
+                }
+            }
+            Message::ProxyFormKindCycled => {
+                if let Some(form) = self.proxy_form.as_mut() {
+                    form.kind = form.kind.next();
+                }
+            }
+            Message::ProxyFormUser(value) => {
+                if let Some(form) = self.proxy_form.as_mut() {
+                    form.user = value;
+                }
+            }
+            Message::ProxyFormPass(value) => {
+                if let Some(form) = self.proxy_form.as_mut() {
+                    form.pass = value;
+                }
+            }
+            Message::ProxyFormSubmit => {
+                let Some(form) = self.proxy_form.clone() else {
+                    return Command::none();
+                };
+                let proxy = match form.build() {
+                    Ok(proxy) => proxy,
+                    Err(e) => {
+                        if let Some(current) = self.proxy_form.as_mut() {
+                            current.error = Some(e);
+                        }
+                        return Command::none();
+                    }
+                };
+
+                let Some(config) = self.config.as_mut() else {
+                    return Command::none();
+                };
+
+                // 改名字要检查是否撞名（规则靠名字找代理）
+                let editing = form.editing;
+                let clash = config
+                    .proxies
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, existing)| Some(idx) != editing && existing.name == proxy.name);
+                if clash {
+                    if let Some(current) = self.proxy_form.as_mut() {
+                        current.error = Some(format!("已经有叫「{}」的代理了", proxy.name));
+                    }
+                    return Command::none();
+                }
+
+                let was_renamed = editing
+                    .and_then(|idx| config.proxies.get(idx))
+                    .map(|old| old.name.clone())
+                    .filter(|old| *old != proxy.name);
+
+                match editing {
+                    Some(idx) => config.proxies[idx] = proxy.clone(),
+                    None => config.proxies.push(proxy.clone()),
+                }
+
+                // 改名后把规则里的引用一起改掉，别留下悬空引用
+                if let Some(old_name) = was_renamed {
+                    for rule in config.rules.iter_mut() {
+                        if let RuleAction::Proxy { Proxy } = &mut rule.action {
+                            if *Proxy == old_name {
+                                *Proxy = proxy.name.clone();
+                            }
+                        }
+                    }
+                }
+
+                self.proxy_form = None;
+                self.log("CONF", &format!("已保存代理 {}", proxy.name));
+                return self.save_config_now();
+            }
+            Message::ProxyFormCancel => {
+                self.proxy_form = None;
+            }
+
+            // ---------- 规则增删改 ----------
+            Message::RuleNew => {
+                if self.config.as_ref().map_or(true, |c| c.proxies.is_empty()) {
+                    self.notice = Some((
+                        "先在「代理」页加一个代理服务器，规则才有得选".to_string(),
+                        TextKind::Gold,
+                    ));
+                    self.tab = Tab::Proxies;
+                    return Command::none();
+                }
+                self.rule_form = Some(RuleForm::blank());
+                self.tab = Tab::Rules;
+            }
+            Message::RuleEdit(index) => {
+                let proxies = self
+                    .config
+                    .as_ref()
+                    .map(|c| c.proxies.clone())
+                    .unwrap_or_default();
+                if let Some(rule) = self.config.as_ref().and_then(|c| c.rules.get(index)) {
+                    self.rule_form = Some(RuleForm::from_rule(index, rule, &proxies));
+                    self.tab = Tab::Rules;
+                }
+            }
+            Message::RuleDelete(index) => {
+                let removed = self
+                    .config
+                    .as_mut()
+                    .and_then(|config| (index < config.rules.len()).then(|| config.rules.remove(index)));
+
+                if let Some(removed) = removed {
+                    let label = removed
+                        .name
+                        .unwrap_or_else(|| format!("第 {} 条", index + 1));
+                    self.log("CONF", &format!("已删除规则 {}", label));
+                }
+                self.rule_form = None;
+                return self.save_config_now();
+            }
+            Message::RuleMove(index, delta) => {
+                let Some(config) = self.config.as_mut() else {
+                    return Command::none();
+                };
+                let target = index as isize + delta as isize;
+                if target < 0 || target as usize >= config.rules.len() {
+                    return Command::none();
+                }
+                config.rules.swap(index, target as usize);
+                self.log("CONF", "规则顺序已调整（顺序决定谁先生效）");
+                return self.save_config_now();
+            }
+            Message::RuleFormName(value) => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.name = value;
+                }
+            }
+            Message::RuleFormActionCycled => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.action = form.action.next();
+                }
+            }
+            Message::RuleFormProxyCycled => {
+                let count = self.config.as_ref().map_or(0, |c| c.proxies.len());
+                if let Some(form) = self.rule_form.as_mut() {
+                    if count > 0 {
+                        form.proxy = (form.proxy + 1) % count;
+                    }
+                }
+            }
+            Message::RuleFormRowKindCycled(row) => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    if let Some(row) = form.rows.get_mut(row) {
+                        row.kind = row.kind.next();
+                        row.value.clear();
+                    }
+                }
+            }
+            Message::RuleFormRowValue(row, value) => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    if let Some(row) = form.rows.get_mut(row) {
+                        row.value = value;
+                    }
+                }
+            }
+            Message::RuleFormRowAdded => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.rows.push(MatchRow {
+                        kind: MatchKind::DomainSuffix,
+                        value: String::new(),
+                    });
+                }
+            }
+            Message::RuleFormRowRemoved(row) => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    if form.rows.len() > 1 {
+                        form.rows.remove(row);
+                    }
+                }
+            }
+            Message::RuleFormSubmit => {
+                let Some(form) = self.rule_form.clone() else {
+                    return Command::none();
+                };
+                let proxies = self
+                    .config
+                    .as_ref()
+                    .map(|c| c.proxies.clone())
+                    .unwrap_or_default();
+
+                let rule = match form.build(&proxies) {
+                    Ok(rule) => rule,
+                    Err(e) => {
+                        if let Some(current) = self.rule_form.as_mut() {
+                            current.error = Some(e);
+                        }
+                        return Command::none();
+                    }
+                };
+
+                let Some(config) = self.config.as_mut() else {
+                    return Command::none();
+                };
+                match form.editing {
+                    Some(idx) if idx < config.rules.len() => config.rules[idx] = rule,
+                    _ => config.rules.push(rule),
+                }
+
+                self.rule_form = None;
+                self.log("CONF", "规则已保存");
+                return self.save_config_now();
+            }
+            Message::RuleFormCancel => {
+                self.rule_form = None;
+            }
+            Message::DefaultActionCycled => {
+                let Some(config) = self.config.as_mut() else {
+                    return Command::none();
+                };
+                let next = next_default_action(&config.default_action, &config.proxies);
+                config.default_action = next;
+                let description = describe_proxy_action(&config.default_action);
+                self.log("CONF", &format!("默认动作改成 {}", description));
+                return self.save_config_now();
+            }
+
+            Message::SaveDone(result) => match result {
+                Ok(path) => {
+                    self.log("CONF", &format!("配置已写入 {}", path));
+                    // 写成功了立刻让守护进程重读，规则马上生效
+                    if self.status.running {
+                        return self.update(Message::ReloadConfig);
+                    }
+                    self.notice = Some((format!("配置已保存：{}", path), TextKind::Green));
+                }
+                Err(e) => {
+                    self.log("CONF", &format!("写配置失败：{}", e));
+                    self.notice = Some((
+                        format!("配置没写进去：{}。这次改动只在界面的内存里，重启就没了", e),
+                        TextKind::Red,
+                    ));
+                }
+            },
             Message::CopyText(what) => {
                 self.log("UI", &format!("已复制：{}", what));
                 return clipboard::write(what);
@@ -418,6 +1063,8 @@ impl Application for App {
             Space::with_width(Length::Fixed(p(12.0))),
             tab_button(Tab::Dashboard, self.tab, p(DEV_TEXT)),
             Space::with_width(Length::Fixed(p(6.0))),
+            tab_button(Tab::Proxies, self.tab, p(DEV_TEXT)),
+            Space::with_width(Length::Fixed(p(6.0))),
             tab_button(Tab::Rules, self.tab, p(DEV_TEXT)),
             Space::with_width(Length::Fixed(p(6.0))),
             tab_button(Tab::Connections, self.tab, p(DEV_TEXT)),
@@ -428,6 +1075,7 @@ impl Application for App {
 
         let body = container(match self.tab {
             Tab::Dashboard => self.dashboard_view(),
+            Tab::Proxies => self.proxies_view(),
             Tab::Rules => self.rules_view(),
             Tab::Connections => self.connections_view(),
             Tab::Logs => self.logs_view(),
@@ -629,7 +1277,9 @@ impl App {
                 body = body.push(Space::with_height(Length::Fixed(p(8.0))));
 
                 let mut list = column![
-                    text("代理服务器").size(p(DEV_TEXT)).style(TextKind::Muted),
+                    text("代理服务器 · 到「代理」页增删改")
+                        .size(p(DEV_TEXT))
+                        .style(TextKind::Muted),
                     Space::with_height(Length::Fixed(p(6.0))),
                 ];
 
@@ -687,23 +1337,180 @@ impl App {
         column![body, Space::with_height(Length::Fill)].into()
     }
 
-    fn rules_view(&self) -> El<'_> {
-        let p = |n: f32| self.dev(n);
-
-        let Some(config) = &self.config else {
-            return empty_panel("没有配置", "先用 routetile-cli gen-config 生成配置文件", p(DEV_TEXT), p(DEV_BIG));
+    /// 把内存里的配置写回文件（成功后由 Message::SaveDone 触发热重载）。
+    fn save_config_now(&mut self) -> Command<Message> {
+        let (Some(config), Some(path)) = (self.config.as_ref(), self.config_path.clone()) else {
+            self.notice = Some(("还没有配置文件，先在上面生成一个".to_string(), TextKind::Red));
+            return Command::none();
         };
 
-        if config.rules.is_empty() {
-            return empty_panel("规则为空", "配置文件里一条规则也没有", p(DEV_TEXT), p(DEV_BIG));
+        let text = config.to_document();
+        Command::perform(write_config(path, text), Message::SaveDone)
+    }
+
+    fn proxies_view(&self) -> El<'_> {
+        let size = self.dev(DEV_TEXT);
+        let gap = self.dev(8.0);
+
+        let Some(config) = &self.config else {
+            return empty_panel(
+                "没有配置",
+                "先在上面生成或指定一个配置文件",
+                self.dev(DEV_TEXT),
+                self.dev(DEV_BIG),
+            );
+        };
+
+        let mut list = column![
+            row![
+                text("代理服务器（规则按名字引用这里）")
+                    .size(size)
+                    .style(TextKind::Muted),
+                Space::with_width(Length::Fill),
+                pixel_button(
+                    "+ 新增代理",
+                    ButtonKind::Primary,
+                    Some(Message::ProxyNew),
+                    size
+                ),
+                Space::with_width(Length::Fixed(self.dev(10.0))),
+            ]
+            .align_items(iced::Alignment::Center),
+            Space::with_height(Length::Fixed(gap)),
+        ];
+
+        if let Some(form) = &self.proxy_form {
+            list = list.push(proxy_form_view(form, size));
+            list = list.push(Space::with_height(Length::Fixed(gap)));
         }
 
-        let mut list = column![];
+        if config.proxies.is_empty() {
+            list = list.push(
+                container(
+                    text("还没有代理服务器。点右上角新增，填上你代理软件的地址和端口就行。")
+                        .size(size)
+                        .style(TextKind::Muted),
+                )
+                .style(PanelKind::Inset)
+                .padding(self.dev(10.0))
+                .width(Length::Fill),
+            );
+        }
+
+        let mut first = true;
+        for (idx, proxy) in config.proxies.iter().enumerate() {
+            if !first {
+                list = list.push(Space::with_height(Length::Fixed(self.dev(6.0))));
+            }
+            first = false;
+
+            let mut facts = row![
+                text(format!("▸ {}", proxy.name))
+                    .size(size)
+                    .style(TextKind::Gold),
+                Space::with_width(Length::Fixed(self.dev(12.0))),
+                text(format!("{:?}", proxy.proxy_type))
+                    .size(size)
+                    .style(TextKind::Cyan),
+                Space::with_width(Length::Fixed(self.dev(12.0))),
+                text(proxy.addr.to_string())
+                    .size(size)
+                    .style(TextKind::Muted),
+            ]
+            .align_items(iced::Alignment::Center);
+
+            if let Some(auth) = &proxy.auth {
+                facts = facts.push(Space::with_width(Length::Fixed(self.dev(12.0))));
+                facts = facts.push(
+                    text(format!("用户 {}", auth.username))
+                        .size(size)
+                        .style(TextKind::Muted),
+                );
+            }
+
+            let card = row![
+                facts.width(Length::Fill),
+                pixel_button("编辑", ButtonKind::Secondary, Some(Message::ProxyEdit(idx)), size),
+                Space::with_width(Length::Fixed(self.dev(6.0))),
+                pixel_button("删除", ButtonKind::Danger, Some(Message::ProxyDelete(idx)), size),
+            ]
+            .align_items(iced::Alignment::Center);
+
+            list = list.push(
+                container(card)
+                    .style(PanelKind::Inset)
+                    .padding(self.dev(8.0))
+                    .width(Length::Fill),
+            );
+        }
+
+        scrollable(list).height(Length::Fill).into()
+    }
+
+    fn rules_view(&self) -> El<'_> {
+        let size = self.dev(DEV_TEXT);
+        let gap = self.dev(8.0);
+
+        let Some(config) = &self.config else {
+            return empty_panel(
+                "没有配置",
+                "先在上面生成或指定一个配置文件",
+                self.dev(DEV_TEXT),
+                self.dev(DEV_BIG),
+            );
+        };
+
+        let mut list = column![
+            row![
+                text("都不命中时").size(size).style(TextKind::Muted),
+                Space::with_width(Length::Fixed(self.dev(8.0))),
+                pixel_button(
+                    describe_proxy_action(&config.default_action),
+                    ButtonKind::Secondary,
+                    Some(Message::DefaultActionCycled),
+                    size
+                ),
+                Space::with_width(Length::Fill),
+                pixel_button(
+                    "+ 新增规则",
+                    ButtonKind::Primary,
+                    Some(Message::RuleNew),
+                    size
+                ),
+                Space::with_width(Length::Fixed(self.dev(10.0))),
+            ]
+            .align_items(iced::Alignment::Center),
+            Space::with_height(Length::Fixed(self.dev(4.0))),
+            text("从上往下匹配，第一条命中的生效")
+                .size(size)
+                .style(TextKind::Muted),
+            Space::with_height(Length::Fixed(gap)),
+        ];
+
+        if let Some(form) = &self.rule_form {
+            list = list.push(rule_form_view(form, &config.proxies, size));
+            list = list.push(Space::with_height(Length::Fixed(gap)));
+        }
+
+        if config.rules.is_empty() {
+            list = list.push(
+                container(
+                    text("一条规则也没有，所有流量都走上面那个默认动作。")
+                        .size(size)
+                        .style(TextKind::Muted),
+                )
+                .style(PanelKind::Inset)
+                .padding(self.dev(10.0))
+                .width(Length::Fill),
+            );
+        }
+
+        let total = config.rules.len();
         let mut first = true;
 
         for (idx, rule) in config.rules.iter().enumerate() {
             if !first {
-                list = list.push(Space::with_height(Length::Fixed(p(6.0))));
+                list = list.push(Space::with_height(Length::Fixed(self.dev(6.0))));
             }
             first = false;
 
@@ -711,7 +1518,6 @@ impl App {
                 .name
                 .clone()
                 .unwrap_or_else(|| format!("规则 {}", idx + 1));
-            let action = describe_action(&rule.action);
             let patterns = rule
                 .matches
                 .iter()
@@ -719,24 +1525,49 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(" + ");
 
+            let left = column![
+                row![
+                    text(format!("{:02}", idx + 1)).size(size).style(TextKind::Muted),
+                    Space::with_width(Length::Fixed(self.dev(10.0))),
+                    text(name).size(size).style(TextKind::Gold),
+                    Space::with_width(Length::Fixed(self.dev(10.0))),
+                    text(format!("→ {}", describe_action(&rule.action)))
+                        .size(size)
+                        .style(TextKind::Cyan),
+                ]
+                .align_items(iced::Alignment::Center),
+                text(patterns).size(size).style(TextKind::Muted),
+            ]
+            .spacing(self.dev(4.0))
+            .width(Length::Fill);
+
+            let card = row![
+                left,
+                pixel_button(
+                    "↑",
+                    ButtonKind::Secondary,
+                    (idx > 0).then_some(Message::RuleMove(idx, -1)),
+                    size
+                ),
+                Space::with_width(Length::Fixed(self.dev(4.0))),
+                pixel_button(
+                    "↓",
+                    ButtonKind::Secondary,
+                    (idx + 1 < total).then_some(Message::RuleMove(idx, 1)),
+                    size
+                ),
+                Space::with_width(Length::Fixed(self.dev(6.0))),
+                pixel_button("编辑", ButtonKind::Secondary, Some(Message::RuleEdit(idx)), size),
+                Space::with_width(Length::Fixed(self.dev(6.0))),
+                pixel_button("删除", ButtonKind::Danger, Some(Message::RuleDelete(idx)), size),
+            ]
+            .align_items(iced::Alignment::Center);
+
             list = list.push(
-                container(
-                    column![
-                        row![
-                            text(format!("{:02}", idx + 1))
-                                .size(p(DEV_TEXT))
-                                .style(TextKind::Muted),
-                            Space::with_width(Length::Fixed(p(10.0))),
-                            text(name).size(p(DEV_TEXT)).style(TextKind::Gold),
-                            Space::with_width(Length::Fixed(p(10.0))),
-                            text(format!("→ {}", action)).size(p(DEV_TEXT)).style(TextKind::Cyan),
-                        ],
-                        text(patterns).size(p(DEV_TEXT)).style(TextKind::Muted),
-                    ],
-                )
-                .style(PanelKind::Inset)
-                .padding(p(8.0))
-                .width(Length::Fill),
+                container(card)
+                    .style(PanelKind::Inset)
+                    .padding(self.dev(8.0))
+                    .width(Length::Fill),
             );
         }
 
@@ -877,6 +1708,273 @@ fn tab_button(tab: Tab, current: Tab, size: f32) -> El<'static> {
         .into()
 }
 
+/// 一行「标题 + 输入框」。
+fn labeled_input(
+    label: &str,
+    placeholder: &str,
+    value: &str,
+    size: f32,
+    make: impl Fn(String) -> Message + 'static,
+) -> El<'static> {
+    column![
+        text(label.to_string()).size(size).style(TextKind::Muted),
+        text_input(placeholder, value)
+            .size(size)
+            .padding(size * 0.35)
+            .width(Length::Fill)
+            .on_input(make),
+    ]
+    .spacing(size * 0.2)
+    .into()
+}
+
+fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
+    let title = if form.editing.is_some() {
+        "编辑代理服务器"
+    } else {
+        "新增代理服务器"
+    };
+
+    let mut body = column![
+        text(title.to_string()).size(size).style(TextKind::Gold),
+        labeled_input(
+            "名字（规则靠它引用）",
+            "local-proxy",
+            &form.name,
+            size,
+            Message::ProxyFormName
+        ),
+        labeled_input(
+            "地址",
+            "127.0.0.1:7897",
+            &form.addr,
+            size,
+            Message::ProxyFormAddr
+        ),
+        row![
+            text("类型").size(size).style(TextKind::Muted),
+            Space::with_width(Length::Fixed(size * 0.6)),
+            pixel_button(
+                form.kind.label(),
+                ButtonKind::Secondary,
+                Some(Message::ProxyFormKindCycled),
+                size
+            ),
+            Space::with_width(Length::Fixed(size * 0.5)),
+            text("点一下切换".to_string())
+                .size(size)
+                .style(TextKind::Muted),
+        ]
+        .align_items(iced::Alignment::Center),
+        labeled_input(
+            "认证用户名（可选，留空表示不要认证）",
+            "user",
+            &form.user,
+            size,
+            Message::ProxyFormUser
+        ),
+        labeled_input(
+            "认证密码（可选）",
+            "password",
+            &form.pass,
+            size,
+            Message::ProxyFormPass
+        ),
+    ]
+    .spacing(size * 0.4);
+
+    if let Some(error) = &form.error {
+        body = body.push(text(error.clone()).size(size).style(TextKind::Red));
+    }
+
+    body = body.push(
+        row![
+            pixel_button(
+                "保存并生效",
+                ButtonKind::Primary,
+                Some(Message::ProxyFormSubmit),
+                size
+            ),
+            Space::with_width(Length::Fixed(size * 0.6)),
+            pixel_button("取消", ButtonKind::Secondary, Some(Message::ProxyFormCancel), size),
+        ]
+        .align_items(iced::Alignment::Center),
+    );
+
+    container(body)
+        .style(PanelKind::Accent)
+        .padding(size * 0.8)
+        .width(Length::Fill)
+        .into()
+}
+
+fn rule_form_view(form: &RuleForm, proxies: &[NamedProxy], size: f32) -> El<'static> {
+    let title = if form.editing.is_some() {
+        "编辑规则"
+    } else {
+        "新增规则"
+    };
+
+    let mut body = column![
+        text(title.to_string()).size(size).style(TextKind::Gold),
+        labeled_input(
+            "规则名（可留空）",
+            "GitHub 走代理",
+            &form.name,
+            size,
+            Message::RuleFormName
+        ),
+        text("满足下面全部条件时生效".to_string())
+            .size(size)
+            .style(TextKind::Muted),
+    ]
+    .spacing(size * 0.4);
+
+    for (idx, row) in form.rows.iter().enumerate() {
+        let can_remove = form.rows.len() > 1;
+        body = body.push(
+            row![
+                pixel_button(
+                    row.kind.label(),
+                    ButtonKind::Secondary,
+                    Some(Message::RuleFormRowKindCycled(idx)),
+                    size
+                ),
+                Space::with_width(Length::Fixed(size * 0.4)),
+                text_input(row.kind.hint(), &row.value)
+                    .size(size)
+                    .padding(size * 0.35)
+                    .width(Length::Fill)
+                    .on_input(move |value| Message::RuleFormRowValue(idx, value)),
+                Space::with_width(Length::Fixed(size * 0.4)),
+                pixel_button(
+                    "删",
+                    ButtonKind::Danger,
+                    can_remove.then_some(Message::RuleFormRowRemoved(idx)),
+                    size
+                ),
+            ]
+            .align_items(iced::Alignment::Center),
+        );
+    }
+
+    body = body.push(pixel_button(
+        "+ 再加一条条件",
+        ButtonKind::Secondary,
+        Some(Message::RuleFormRowAdded),
+        size,
+    ));
+
+    let mut action_row = row![
+        text("命中后".to_string()).size(size).style(TextKind::Muted),
+        Space::with_width(Length::Fixed(size * 0.5)),
+        pixel_button(
+            form.action.label(),
+            ButtonKind::Secondary,
+            Some(Message::RuleFormActionCycled),
+            size
+        ),
+        Space::with_width(Length::Fixed(size * 0.5)),
+        text("点一下切换".to_string())
+            .size(size)
+            .style(TextKind::Muted),
+    ]
+    .align_items(iced::Alignment::Center);
+
+    if form.action == ActionKind::Proxy {
+        let proxy_name = proxies
+            .get(form.proxy)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "（没有代理）".to_string());
+
+        action_row = action_row.push(Space::with_width(Length::Fixed(size * 0.5)));
+        action_row = action_row.push(pixel_button(
+            proxy_name,
+            ButtonKind::Primary,
+            (proxies.len() > 1).then_some(Message::RuleFormProxyCycled),
+            size
+        ));
+    }
+
+    body = body.push(action_row);
+
+    if let Some(error) = &form.error {
+        body = body.push(text(error.clone()).size(size).style(TextKind::Red));
+    }
+
+    body = body.push(
+        row![
+            pixel_button(
+                "保存并生效",
+                ButtonKind::Primary,
+                Some(Message::RuleFormSubmit),
+                size
+            ),
+            Space::with_width(Length::Fixed(size * 0.6)),
+            pixel_button("取消", ButtonKind::Secondary, Some(Message::RuleFormCancel), size),
+        ]
+        .align_items(iced::Alignment::Center),
+    );
+
+    container(body)
+        .style(PanelKind::Accent)
+        .padding(size * 0.8)
+        .width(Length::Fill)
+        .into()
+}
+
+/// 默认动作循环：直连 → 拒绝 → 各代理 → 直连。
+fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAction {
+    let make = |proxy: &NamedProxy| {
+        ProxyAction::Proxy(ProxyTarget {
+            addr: proxy.addr,
+            proxy_type: proxy.proxy_type,
+            auth: proxy.auth.clone(),
+        })
+    };
+
+    match current {
+        ProxyAction::Direct => ProxyAction::Reject,
+        ProxyAction::Reject => proxies.first().map(make).unwrap_or(ProxyAction::Direct),
+        ProxyAction::Proxy(target) => {
+            let position = proxies
+                .iter()
+                .position(|p| p.addr == target.addr && p.proxy_type == target.proxy_type);
+
+            match position {
+                Some(idx) if idx + 1 < proxies.len() => make(&proxies[idx + 1]),
+                _ => ProxyAction::Direct,
+            }
+        }
+    }
+}
+
+/// 写配置文件：先写临时文件再改名，避免写到一半留下半个文件。
+async fn write_config(path: PathBuf, text: String) -> Result<String, String> {
+    write_config_sync(&path, &text)?;
+    Ok(path.display().to_string())
+}
+
+fn write_config_sync(path: &Path, text: &str) -> Result<(), String> {
+    let temp = path.with_extension("toml.tmp");
+
+    std::fs::write(&temp, text).map_err(|e| describe_write_error(path, &e))?;
+    std::fs::rename(&temp, path).map_err(|e| describe_write_error(path, &e))?;
+
+    Ok(())
+}
+
+fn describe_write_error(path: &Path, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "{} 属于 root，普通用户改不了；用 sudo 改它，或者把配置放到 ~/.config/routetile/",
+            path.display()
+        )
+    } else {
+        format!("写入 {} 失败: {}", path.display(), error)
+    }
+}
+
 fn pixel_button(
     label: impl Into<String>,
     kind: ButtonKind,
@@ -940,8 +2038,18 @@ fn describe_match(pattern: &MatchPattern) -> String {
 }
 
 /// 初始标签页，可用 `ROUTETILE_TAB=rules|connections|logs` 指定。
+/// 自测用：`ROUTETILE_FORM=proxy|rule` 时一进来就把对应表单打开，方便看排版。
+fn initial_form() -> Option<Tab> {
+    match std::env::var("ROUTETILE_FORM").as_deref() {
+        Ok("proxy") => Some(Tab::Proxies),
+        Ok("rule") => Some(Tab::Rules),
+        _ => None,
+    }
+}
+
 fn initial_tab() -> Tab {
     match std::env::var("ROUTETILE_TAB").as_deref() {
+        Ok("proxies") => Tab::Proxies,
         Ok("rules") => Tab::Rules,
         Ok("connections") => Tab::Connections,
         Ok("logs") => Tab::Logs,
@@ -1065,4 +2173,150 @@ async fn start_daemon(config_path: PathBuf) -> Result<(), String> {
                 format!("调用 pkexec 失败: {}", e)
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy(name: &str, addr: &str, kind: ProxyKind) -> NamedProxy {
+        NamedProxy {
+            name: name.to_string(),
+            addr: addr.parse().unwrap(),
+            proxy_type: kind.to_type(),
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn 代理表单会挡住写错的地址() {
+        let mut form = ProxyForm::blank();
+        form.name = "p".into();
+        form.addr = "127.0.0.1".into();
+        assert!(form.build().is_err(), "少了端口应该报错");
+
+        form.addr = "7897".into();
+        assert!(form.build().is_err());
+
+        form.addr = "127.0.0.1:7897".into();
+        assert!(form.build().is_ok());
+
+        form.name = "  ".into();
+        assert!(form.build().is_err(), "名字空着应该报错");
+    }
+
+    #[test]
+    fn 代理表单会带上可选认证() {
+        let mut form = ProxyForm::blank();
+        form.name = "p".into();
+        form.addr = "127.0.0.1:1080".into();
+        form.user = "u".into();
+        form.pass = "p".into();
+
+        let built = form.build().unwrap();
+        assert_eq!(built.auth.as_ref().unwrap().username, "u");
+
+        form.user.clear();
+        form.pass.clear();
+        assert!(form.build().unwrap().auth.is_none());
+    }
+
+    #[test]
+    fn 规则表单能把各种条件写对() {
+        let proxies = vec![proxy("local", "127.0.0.1:7897", ProxyKind::Http)];
+
+        let mut form = RuleForm::blank();
+        form.name = "测试".into();
+        form.action = ActionKind::Proxy;
+        form.proxy = 0;
+        form.rows = vec![
+            MatchRow { kind: MatchKind::DomainSuffix, value: "github.com".into() },
+            MatchRow { kind: MatchKind::PortRange, value: "80-90".into() },
+            MatchRow { kind: MatchKind::IpCidr, value: "10.0.0.0/8".into() },
+        ];
+
+        let rule = form.build(&proxies).unwrap();
+        assert_eq!(rule.matches.len(), 3);
+        assert!(matches!(rule.action, RuleAction::Proxy { .. }));
+        assert_eq!(rule.name.as_deref(), Some("测试"));
+    }
+
+    #[test]
+    fn 规则表单会挡住坏条件() {
+        let proxies = vec![proxy("local", "127.0.0.1:7897", ProxyKind::Http)];
+
+        let mut form = RuleForm::blank();
+
+        form.rows = vec![MatchRow { kind: MatchKind::IpCidr, value: "10.0.0/8".into() }];
+        assert!(form.build(&proxies).is_err(), "网段写错应该报错");
+
+        form.rows = vec![MatchRow { kind: MatchKind::Port, value: "70000".into() }];
+        assert!(form.build(&proxies).is_err(), "端口越界应该报错");
+
+        form.rows = vec![MatchRow { kind: MatchKind::PortRange, value: "90-80".into() }];
+        assert!(form.build(&proxies).is_err(), "端口段起点比终点大应该报错");
+
+        form.rows = vec![MatchRow { kind: MatchKind::Domain, value: "  ".into() }];
+        assert!(form.build(&proxies).is_err(), "空值应该报错");
+
+        form.rows = vec![];
+        form.rows.push(MatchRow { kind: MatchKind::Domain, value: "a.com".into() });
+        form.rows.clear();
+        assert!(form.build(&proxies).is_err(), "没有条件应该报错");
+    }
+
+    #[test]
+    fn 走代理但一个代理都没有时要报错() {
+        let mut form = RuleForm::blank();
+        form.rows = vec![MatchRow { kind: MatchKind::Domain, value: "a.com".into() }];
+        form.action = ActionKind::Proxy;
+        assert!(form.build(&[]).is_err());
+    }
+
+    #[test]
+    fn 默认动作能循环一圈回到直连() {
+        let proxies = vec![
+            proxy("a", "127.0.0.1:7897", ProxyKind::Http),
+            proxy("b", "127.0.0.1:1080", ProxyKind::Socks5),
+        ];
+
+        let mut action = ProxyAction::Direct;
+        action = next_default_action(&action, &proxies);
+        assert_eq!(action, ProxyAction::Reject);
+
+        action = next_default_action(&action, &proxies);
+        assert!(matches!(&action, ProxyAction::Proxy(t) if t.addr.port() == 7897));
+
+        action = next_default_action(&action, &proxies);
+        assert!(matches!(&action, ProxyAction::Proxy(t) if t.addr.port() == 1080));
+
+        action = next_default_action(&action, &proxies);
+        assert_eq!(action, ProxyAction::Direct);
+    }
+
+    #[test]
+    fn 写盘能把配置原样读回来() {
+        let dir = std::env::temp_dir().join(format!("routetile-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let mut config: Config = toml::from_str("default_action = \"Direct\"").unwrap();
+        config.socket_path = "/tmp/rt.sock".into();
+        config.proxies.push(proxy("local", "127.0.0.1:7897", ProxyKind::Http));
+        config.rules.push(Rule {
+            name: Some("测试".into()),
+            matches: vec![MatchPattern::DomainSuffix("github.com".into())],
+            action: RuleAction::Proxy { Proxy: "local".into() },
+        });
+
+        write_config_sync(&path, &config.to_document()).expect("写盘失败");
+
+        let read_back = Config::from_file(&path).expect("读回来失败");
+        assert_eq!(read_back.proxies.len(), 1);
+        assert_eq!(read_back.rules.len(), 1);
+        assert_eq!(read_back.socket_path, "/tmp/rt.sock");
+        assert!(!path.with_extension("toml.tmp").exists(), "临时文件应该被改名掉");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

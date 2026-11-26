@@ -7,9 +7,11 @@ use std::path::Path;
 /// 全局配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// 代理服务器列表
+    /// 代理服务器列表（允许为空）
+    #[serde(default)]
     pub proxies: Vec<NamedProxy>,
-    /// 规则列表（按顺序匹配）
+    /// 规则列表（按顺序匹配，允许为空）
+    #[serde(default)]
     pub rules: Vec<Rule>,
     /// 默认动作（规则都不匹配时）
     pub default_action: ProxyAction,
@@ -113,6 +115,129 @@ impl Config {
     pub fn resolve_action(&self, action: &RuleAction) -> ProxyAction {
         action.to_action(&self.proxies)
     }
+
+    /// 把配置写成一份带注释的 TOML 文本（图形界面保存时用）。
+    ///
+    /// 手写而不是 `toml::to_string`，就是为了保住注释和分组，
+    /// 让这个文件对人依然可读、可手改。
+    pub fn to_document(&self) -> String {
+        let mut out = String::new();
+
+        out.push_str("# RouteTile 配置文件\n");
+        out.push_str("# 由图形界面维护；手工改这个文件同样生效，改完点「重新载入」即可\n\n");
+
+        out.push_str("# 界面和守护进程接头用的本地 socket\n");
+        out.push_str(&format!("socket_path = \"{}\"\n", escape_str(&self.socket_path)));
+        out.push_str("# 日志级别：trace / debug / info / warn / error\n");
+        out.push_str(&format!("log_level = \"{}\"\n\n", escape_str(&self.log_level)));
+
+        out.push_str("# 默认动作：所有规则都没命中时怎么办\n");
+        out.push_str(&format!(
+            "default_action = {}\n\n",
+            proxy_action_toml(&self.default_action)
+        ));
+
+        out.push_str("# 代理服务器 --------------------------------------------------\n");
+        if self.proxies.is_empty() {
+            out.push_str("# （还没有代理服务器：界面上「代理」页可以加）\n");
+        }
+        for proxy in &self.proxies {
+            out.push_str("\n[[proxies]]\n");
+            out.push_str(&format!("name = \"{}\"\n", escape_str(&proxy.name)));
+            out.push_str(&format!("addr = \"{}\"\n", proxy.addr));
+            out.push_str(&format!(
+                "type = \"{}\"\n",
+                proxy_type_name(proxy.proxy_type)
+            ));
+            if let Some(auth) = &proxy.auth {
+                out.push_str(&format!(
+                    "auth = {{ username = \"{}\", password = \"{}\" }}\n",
+                    escape_str(&auth.username),
+                    escape_str(&auth.password)
+                ));
+            }
+        }
+
+        out.push_str("\n# 规则（从上到下匹配，第一个命中的生效）-------------------------\n");
+        if self.rules.is_empty() {
+            out.push_str("# （还没有规则：所有流量都走上面的默认动作）\n");
+        }
+        for rule in &self.rules {
+            out.push_str("\n[[rules]]\n");
+            if let Some(name) = &rule.name {
+                out.push_str(&format!("name = \"{}\"\n", escape_str(name)));
+            }
+            out.push_str("matches = [\n");
+            for pattern in &rule.matches {
+                out.push_str(&format!("    {},\n", match_pattern_toml(pattern)));
+            }
+            out.push_str("]\n");
+            out.push_str(&format!("action = {}\n", rule_action_toml(&rule.action)));
+        }
+
+        out
+    }
+}
+
+/// TOML 字符串里的转义。
+fn escape_str(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn proxy_type_name(proxy_type: ProxyType) -> &'static str {
+    match proxy_type {
+        ProxyType::Http => "Http",
+        ProxyType::Socks5 => "Socks5",
+    }
+}
+
+fn proxy_target_toml(target: &ProxyTarget) -> String {
+    let mut out = format!(
+        "{{ addr = \"{}\", proxy_type = \"{}\"",
+        target.addr,
+        proxy_type_name(target.proxy_type)
+    );
+    if let Some(auth) = &target.auth {
+        out.push_str(&format!(
+            ", auth = {{ username = \"{}\", password = \"{}\" }}",
+            escape_str(&auth.username),
+            escape_str(&auth.password)
+        ));
+    }
+    out.push_str(" }");
+    out
+}
+
+fn proxy_action_toml(action: &ProxyAction) -> String {
+    match action {
+        ProxyAction::Direct => "\"Direct\"".to_string(),
+        ProxyAction::Reject => "\"Reject\"".to_string(),
+        ProxyAction::Proxy(target) => format!("{{ Proxy = {} }}", proxy_target_toml(target)),
+    }
+}
+
+fn rule_action_toml(action: &RuleAction) -> String {
+    match action {
+        RuleAction::Simple(name) => format!("\"{}\"", escape_str(name)),
+        RuleAction::Proxy { Proxy } => format!("{{ Proxy = \"{}\" }}", escape_str(Proxy)),
+    }
+}
+
+fn match_pattern_toml(pattern: &MatchPattern) -> String {
+    match pattern {
+        MatchPattern::Domain(domain) => format!("{{ Domain = \"{}\" }}", escape_str(domain)),
+        MatchPattern::DomainSuffix(domain) => {
+            format!("{{ DomainSuffix = \"{}\" }}", escape_str(domain))
+        }
+        MatchPattern::DomainKeyword(keyword) => {
+            format!("{{ DomainKeyword = \"{}\" }}", escape_str(keyword))
+        }
+        MatchPattern::IpCidr(net) => format!("{{ IpCidr = \"{}\" }}", net),
+        MatchPattern::Port(port) => format!("{{ Port = {} }}", port),
+        MatchPattern::PortRange(start, end) => {
+            format!("{{ PortRange = [{}, {}] }}", start, end)
+        }
+    }
 }
 
 /// 生成示例配置
@@ -191,5 +316,52 @@ mod tests {
         assert!(config.validate().is_ok());
         assert!(!config.proxies.is_empty());
         assert!(!config.rules.is_empty());
+    }
+
+    #[test]
+    fn test_document_round_trip() {
+        let original: Config = toml::from_str(&example_config()).expect("解析示例配置失败");
+        let document = original.to_document();
+        let parsed: Config = toml::from_str(&document).expect("回读自己写的配置失败");
+
+        assert_eq!(original.proxies.len(), parsed.proxies.len());
+        assert_eq!(original.rules.len(), parsed.rules.len());
+        assert_eq!(original.socket_path, parsed.socket_path);
+        assert_eq!(original.log_level, parsed.log_level);
+        assert_eq!(original.default_action, parsed.default_action);
+
+        for (a, b) in original.rules.iter().zip(parsed.rules.iter()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(
+                format!("{:?}", a.matches),
+                format!("{:?}", b.matches),
+                "规则 {} 的匹配条件没写对",
+                a.name.clone().unwrap_or_default()
+            );
+            assert_eq!(format!("{:?}", a.action), format!("{:?}", b.action));
+        }
+    }
+
+    #[test]
+    fn test_document_keeps_proxy_auth_and_default_action() {
+        let text = r#"
+socket_path = "/tmp/rt.sock"
+log_level = "info"
+default_action = { Proxy = { addr = "127.0.0.1:7897", proxy_type = "Http" } }
+
+[[proxies]]
+name = "带密码的代理"
+addr = "10.1.2.3:1080"
+type = "Socks5"
+auth = { username = "u", password = "p,q" }
+"#;
+        let config: Config = toml::from_str(text).expect("解析失败");
+        assert!(config.validate().is_ok());
+        assert_eq!(config.proxies[0].auth.as_ref().unwrap().password, "p,q");
+
+        let document = config.to_document();
+        let parsed: Config = toml::from_str(&document).expect("回读失败");
+        assert_eq!(parsed.default_action, config.default_action);
+        assert_eq!(parsed.proxies[0].auth, config.proxies[0].auth);
     }
 }

@@ -8,7 +8,7 @@
 
 use iced::widget::button;
 use iced::widget::container::{self, StyleSheet as _};
-use iced::widget::{rule, scrollable, text};
+use iced::widget::{rule, scrollable, text, text_input};
 use iced::{Background, Border, Color, Shadow, Vector};
 
 /// 8-bit 复古调色板。
@@ -203,6 +203,48 @@ impl button::StyleSheet for Pixel {
             border: self.border(pal::BORDER_DIM),
             ..self.active(style)
         }
+    }
+}
+
+impl text_input::StyleSheet for Pixel {
+    type Style = ();
+
+    fn active(&self, _style: &()) -> text_input::Appearance {
+        text_input::Appearance {
+            background: Background::Color(pal::INSET),
+            border: self.border(pal::BORDER_DIM),
+            icon_color: pal::MUTED,
+        }
+    }
+
+    fn focused(&self, _style: &()) -> text_input::Appearance {
+        text_input::Appearance {
+            background: Background::Color(pal::INSET),
+            border: self.border(pal::GOLD),
+            icon_color: pal::GOLD,
+        }
+    }
+
+    fn placeholder_color(&self, _style: &()) -> Color {
+        pal::MUTED
+    }
+
+    fn value_color(&self, _style: &()) -> Color {
+        pal::TEXT
+    }
+
+    fn disabled_color(&self, _style: &()) -> Color {
+        pal::BORDER_DIM
+    }
+
+    fn selection_color(&self, _style: &()) -> Color {
+        pal::BORDER
+    }
+
+    fn disabled(&self, style: &()) -> text_input::Appearance {
+        let mut appearance = self.active(style);
+        appearance.border = self.border(pal::BORDER_DIM);
+        appearance
     }
 }
 
