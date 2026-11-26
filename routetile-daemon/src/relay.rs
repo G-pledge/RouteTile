@@ -321,6 +321,7 @@ mod tests {
             default_action: ProxyAction::Direct,
             socket_path: "/tmp/none.sock".into(),
             log_level: "error".into(),
+            intercept: routetile_core::config::InterceptScope::Cgroup,
         }
     }
 

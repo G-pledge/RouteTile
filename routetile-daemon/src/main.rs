@@ -9,6 +9,7 @@ mod stats;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use routetile_core::config::InterceptScope;
 use routetile_core::{Config, RuleEngine};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -69,19 +70,34 @@ async fn main() -> Result<()> {
         info!("已创建 cgroup: {:?}", args.cgroup);
     }
     info!(
-        "把要代理的程序放进路由组： echo <进程号> | sudo tee {}/cgroup.procs",
-        args.cgroup.display()
+        "接管范围: {}",
+        match config.intercept {
+            InterceptScope::All => "全部程序（root 进程除外），由规则决定谁走代理",
+            InterceptScope::Cgroup => "只接管路由组里的程序",
+        }
     );
 
     // 把子组交给「真正的那个人」，这样之后把程序放进来就不用再提权
     match give_cgroup_to_caller(&args.cgroup) {
-        Ok(Some(owner)) => info!("路由组已交给 {}，普通权限也能往里面加进程", owner),
+        Ok(Some(owner)) => {
+            if config.intercept == InterceptScope::Cgroup {
+                info!("路由组已交给 {}，普通权限也能往里面加进程", owner);
+            } else {
+                debug!("路由组已交给 {}", owner);
+            }
+        }
         Ok(None) => debug!("没找到发起者用户，路由组保持 root 所有"),
         Err(e) => warn!("调整路由组所有者失败: {:#}", e),
     }
 
-    // 加载并附加 BPF 程序
-    let bpf = bpf_manager::BpfManager::new(&args.cgroup, config.clone())
+    // 加载并附加 BPF 程序。
+    // 观测钩子挂在「会被接管的那批进程」的 cgroup 上：管全部进程时就挂根组，
+    // 否则挂路由组。这个钩子只上报、只返回 1（放行），不改变任何行为。
+    let observe_at: std::path::PathBuf = match config.intercept {
+        InterceptScope::All => std::path::PathBuf::from("/sys/fs/cgroup"),
+        InterceptScope::Cgroup => args.cgroup.clone(),
+    };
+    let bpf = bpf_manager::BpfManager::new(&observe_at, config.clone())
         .context("初始化 BPF 管理器失败")?;
     info!("BPF 程序已加载并附加到 cgroup");
 
@@ -104,7 +120,12 @@ async fn main() -> Result<()> {
         None
     } else {
         Some(
-            firewall::RedirectGuard::install(&args.cgroup, args.relay_port, &bypass)
+            firewall::RedirectGuard::install(
+                &args.cgroup,
+                args.relay_port,
+                &bypass,
+                config.intercept,
+            )
                 .context("安装重定向规则失败（需要 root 和 nftables）")?,
         )
     };

@@ -21,6 +21,20 @@ pub struct Config {
     /// 日志级别
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// 接管范围（哪些进程的网络要被拦下来）
+    #[serde(default)]
+    pub intercept: InterceptScope,
+}
+
+/// 接管范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum InterceptScope {
+    /// 接管整台机器上所有进程（root 进程除外）—— 对标 Proxifier 的做法，
+    /// 由规则来决定「谁走代理、谁直连」
+    #[default]
+    All,
+    /// 只接管被放进路由组（cgroup）的那些进程
+    Cgroup,
 }
 
 impl Default for Config {
@@ -31,6 +45,7 @@ impl Default for Config {
             default_action: ProxyAction::Direct,
             socket_path: default_socket_path(),
             log_level: default_log_level(),
+            intercept: InterceptScope::default(),
         }
     }
 }
@@ -142,6 +157,13 @@ impl Config {
         out.push_str(&format!("socket_path = \"{}\"\n", escape_str(&self.socket_path)));
         out.push_str("# 日志级别：trace / debug / info / warn / error\n");
         out.push_str(&format!("log_level = \"{}\"\n\n", escape_str(&self.log_level)));
+
+        out.push_str("# 接管范围：All = 整台机器的程序都管（root 进程除外，规则决定谁走代理）\n");
+        out.push_str("#           Cgroup = 只管被放进路由组的程序\n");
+        out.push_str(&format!("intercept = \"{}\"\n\n", match self.intercept {
+            InterceptScope::All => "All",
+            InterceptScope::Cgroup => "Cgroup",
+        }));
 
         out.push_str("# 默认动作：所有规则都没命中时怎么办\n");
         out.push_str(&format!(
@@ -343,6 +365,33 @@ mod tests {
         assert!(parsed.rules.is_empty());
         assert_eq!(parsed.default_action, ProxyAction::Direct);
         assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn 接管范围能原样写回去() {
+        let mut config = Config::default();
+        assert_eq!(config.intercept, InterceptScope::All, "默认应该是接管全部");
+
+        let document = config.to_document();
+        assert!(document.contains("intercept = \"All\""), "写出来没有接管范围:\n{document}");
+
+        config.intercept = InterceptScope::Cgroup;
+        let document = config.to_document();
+        let parsed: Config = toml::from_str(&document).expect("回读失败");
+        assert_eq!(parsed.intercept, InterceptScope::Cgroup);
+    }
+
+    #[test]
+    fn 老配置没有接管范围时按全部接管() {
+        // 之前的配置文件里没有 intercept 这一行，升级后不能读不动
+        let parsed: Config = toml::from_str(
+            r#"
+                socket_path = "/tmp/x.sock"
+                default_action = "Direct"
+            "#,
+        )
+        .expect("老配置读不动了");
+        assert_eq!(parsed.intercept, InterceptScope::All);
     }
 
     #[test]

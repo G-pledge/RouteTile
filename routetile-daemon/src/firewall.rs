@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use tracing::{debug, info, warn};
 
 use crate::proxy_handler::SELF_MARK;
+use routetile_core::config::InterceptScope;
 
 /// 防火墙表名，删除和创建都用它。
 const TABLE: &str = "routetile";
@@ -31,8 +32,13 @@ impl RedirectGuard {
     /// - `cgroup` 是 systemd cgroup v2 的路径（/sys/fs/cgroup/...）
     /// - `relay_port` 是本地中继监听的端口
     /// - `bypass` 是上游代理地址，避免把代理自己的流量又拐回来
-    pub fn install(cgroup: &Path, relay_port: u16, bypass: &[SocketAddr]) -> Result<Self> {
-        let script = build_script(cgroup, relay_port, bypass)?;
+    pub fn install(
+        cgroup: &Path,
+        relay_port: u16,
+        bypass: &[SocketAddr],
+        scope: InterceptScope,
+    ) -> Result<Self> {
+        let script = build_script(cgroup, relay_port, bypass, scope)?;
 
         // 先把上一次可能残留的表删掉，保证可重复执行
         let _ = run_nft("delete table inet routetile");
@@ -44,11 +50,14 @@ impl RedirectGuard {
             "安装 nftables 规则失败（脚本已写入 debug 日志）".to_string()
         })?;
 
-        info!(
-            "已安装重定向规则：cgroup {} -> 127.0.0.1:{}",
-            cgroup.display(),
-            relay_port
-        );
+        match scope {
+            InterceptScope::All => info!("已安装重定向规则：全部程序（root 除外）-> 127.0.0.1:{}", relay_port),
+            InterceptScope::Cgroup => info!(
+                "已安装重定向规则：cgroup {} -> 127.0.0.1:{}",
+                cgroup.display(),
+                relay_port
+            ),
+        }
 
         Ok(Self { installed: true })
     }
@@ -72,8 +81,17 @@ impl Drop for RedirectGuard {
 }
 
 /// 生成 nft 脚本。
-fn build_script(cgroup: &Path, relay_port: u16, bypass: &[SocketAddr]) -> Result<String> {
-    let match_expr = cgroup_match(cgroup)?;
+fn build_script(
+    cgroup: &Path,
+    relay_port: u16,
+    bypass: &[SocketAddr],
+    scope: InterceptScope,
+) -> Result<String> {
+    // 只管路由组时，要在规则里带 cgroup 限定；管全部进程就不带，整机生效
+    let match_expr = match scope {
+        InterceptScope::All => String::new(),
+        InterceptScope::Cgroup => cgroup_match(cgroup)?,
+    };
 
     let mut s = String::new();
     s.push_str("table inet routetile {\n");
@@ -188,12 +206,20 @@ mod tests {
     /// 用「用户+网络命名空间」里的 nft 做真实语法检查，不需要 root。
     ///
     /// 这条测试能抓住「redirect 前面缺协议匹配」这类只在真机上才暴露的错。
+    /// 两种接管范围都要查一遍：全部接管是现在默认的做法。
     #[test]
     fn nft_脚本语法正确() {
+        for scope in [InterceptScope::All, InterceptScope::Cgroup] {
+            check_script(scope);
+        }
+    }
+
+    fn check_script(scope: InterceptScope) {
         let script = build_script(
             Path::new("/sys/fs/cgroup/routetile"),
             12345,
             &["127.0.0.1:7897".parse().unwrap()],
+            scope,
         )
         .expect("生成脚本失败");
 
@@ -223,8 +249,12 @@ mod tests {
             if stderr.contains("unshare:") {
                 return;
             }
-            panic!("nft 语法检查失败:\n{}
-脚本:\n{}", stderr.trim(), script);
+            panic!(
+                "nft 语法检查失败（{:?}）:\n{}\n脚本:\n{}",
+                scope,
+                stderr.trim(),
+                script
+            );
         }
     }
 
@@ -251,6 +281,7 @@ mod tests {
             Path::new("/sys/fs/cgroup/user.slice/app.slice"),
             12345,
             &["10.0.0.1:1080".parse().unwrap()],
+            InterceptScope::Cgroup,
         )
         .unwrap();
 
@@ -260,5 +291,27 @@ mod tests {
         assert!(script.contains("ip daddr 10.0.0.1 tcp dport 1080 return"));
         assert!(script.contains("socket cgroupv2 level 2 \"user.slice/app.slice\""));
         assert!(script.contains("redirect to :12345"));
+    }
+
+    #[test]
+    fn 全部接管时不带_cgroup_限定但仍然有保险规则() {
+        let script = build_script(
+            Path::new("/sys/fs/cgroup/routetile"),
+            12345,
+            &["10.0.0.1:1080".parse().unwrap()],
+            InterceptScope::All,
+        )
+        .unwrap();
+
+        assert!(
+            !script.contains("cgroupv2"),
+            "接管全部进程时不该带 cgroup 限定:\n{script}"
+        );
+        // 防回环那几条一条都不能少
+        assert!(script.contains(&format!("meta mark {:#x} return", SELF_MARK)));
+        assert!(script.contains("ip daddr 127.0.0.0/8 return"));
+        assert!(script.contains("meta skuid 0 return"));
+        assert!(script.contains("ip daddr 10.0.0.1 tcp dport 1080 return"));
+        assert!(script.contains("meta l4proto tcp redirect to :12345"));
     }
 }

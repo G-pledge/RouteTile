@@ -264,6 +264,7 @@ mod tests {
                 action: RuleAction::Simple("Direct".into()),
             }],
             default_action: ProxyAction::Reject,
+            intercept: Default::default(),
             socket_path: "".into(),
             log_level: "info".into(),
         };
@@ -317,6 +318,7 @@ mod tests {
                 action: RuleAction::Simple("Direct".into()),
             }],
             default_action: ProxyAction::Reject,
+            intercept: Default::default(),
             socket_path: "".into(),
             log_level: "info".into(),
         };

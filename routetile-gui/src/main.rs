@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use iced::{
     clipboard, Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
 };
-use routetile_core::config::{NamedProxy, Rule, RuleAction};
+use routetile_core::config::{InterceptScope, NamedProxy, Rule, RuleAction};
 use routetile_core::types::{
     ConnectionRecord, MatchPattern, ProxyAction, ProxyAuth, ProxyTarget, ProxyType,
 };
@@ -93,6 +93,9 @@ enum Message {
 
     // 写盘结果
     SaveDone(Result<String, String>),
+
+    // 切换接管范围（全部程序 / 只管名单）
+    InterceptCycled,
 
     // 把程序放进路由组
     PidInputChanged(String),
@@ -967,6 +970,33 @@ impl Application for App {
                     ));
                 }
             },
+            Message::InterceptCycled => {
+                let Some(config) = self.config.as_mut() else {
+                    return Command::none();
+                };
+
+                config.intercept = match config.intercept {
+                    InterceptScope::All => InterceptScope::Cgroup,
+                    InterceptScope::Cgroup => InterceptScope::All,
+                };
+
+                let now = match config.intercept {
+                    InterceptScope::All => "全部程序（root 除外）",
+                    InterceptScope::Cgroup => "只有名单里的程序",
+                };
+
+                self.log("CGRP", &format!("接管范围改成：{now}"));
+                self.notice = Some((
+                    format!(
+                        "接管范围已改成「{}」；这条只在启动时决定，点 ■ 再点 ▶ 才生效",
+                        now
+                    ),
+                    TextKind::Gold,
+                ));
+
+                // 顺手存盘，免得改了没保存
+                return self.save_config_now();
+            }
             Message::PidInputChanged(value) => {
                 self.pid_input = value;
             }
@@ -1469,58 +1499,98 @@ impl App {
             }
         }
 
-        // 路由组：只有组里的进程会被接管，别的照旧直连
+        // 接管范围：谁来被管，是「全部程序」还是「只有名单里的」
+        let scope = self
+            .config
+            .as_ref()
+            .map(|config| config.intercept)
+            .unwrap_or_default();
+
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-        let mut group = column![
-            text("要接管的程序".to_string())
+
+        let mut scope_row = row![
+            text("接管范围".to_string())
                 .size(p(DEV_TEXT))
                 .style(TextKind::Gold),
-            text("只接管放进来的程序,其它程序一点都不受影响".to_string())
-                .size(p(DEV_TEXT))
-                .style(TextKind::Muted),
-            Space::with_height(Length::Fixed(p(6.0))),
-            row![
-                text_input("填进程号(如 2481)或程序名(如 chrome)", &self.pid_input)
-                    .size(p(DEV_TEXT))
-                    .padding(p(DEV_TEXT) * 0.35)
-                    .width(Length::Fill)
-                    .on_input(Message::PidInputChanged),
-                Space::with_width(Length::Fixed(p(8.0))),
-                pixel_button(
-                    "放进去",
-                    ButtonKind::Primary,
-                    running.then_some(Message::AddToCgroup),
-                    p(DEV_TEXT)
-                ),
-            ]
-            .align_items(iced::Alignment::Center),
-            Space::with_height(Length::Fixed(p(6.0))),
-            text(format!("已经在管的程序:{} 个", self.cgroup_procs.len()))
-                .size(p(DEV_TEXT))
-                .style(TextKind::Muted),
-            text(format!(
-                "({} 里的成员才会被接管)",
-                self.cgroup_path()
-            ))
+            Space::with_width(Length::Fixed(p(10.0))),
+            text(match scope {
+                InterceptScope::All => "全部程序（root 进程除外）".to_string(),
+                InterceptScope::Cgroup => "只有下面名单里的程序".to_string(),
+            })
             .size(p(DEV_TEXT))
             .style(TextKind::Muted),
-        ];
+            Space::with_width(Length::Fixed(p(10.0))),
+        ]
+        .align_items(iced::Alignment::Center);
 
-        if running && self.cgroup_procs.is_empty() {
-            group = group.push(Space::with_height(Length::Fixed(p(4.0))));
-            group = group.push(
-                text("现在一个都没管:浏览器要写进来才会走代理".to_string())
-                    .size(p(DEV_TEXT))
-                    .style(TextKind::Red),
-            );
+        // 改了要重启才生效，所以按钮文案说实话
+        scope_row = scope_row.push(pixel_button(
+            match scope {
+                InterceptScope::All => "改成只管名单",
+                InterceptScope::Cgroup => "改成全部程序",
+            },
+            ButtonKind::Secondary,
+            Some(Message::InterceptCycled),
+            p(DEV_TEXT),
+        ));
+
+        body = body.push(scope_row);
+
+        match scope {
+            InterceptScope::All => {
+                body = body.push(
+                    text("规则决定谁走代理、谁直连；不在规则里的照旧直连".to_string())
+                        .size(p(DEV_TEXT))
+                        .style(TextKind::Muted),
+                );
+            }
+            InterceptScope::Cgroup => {
+                let mut group = column![
+                    text("下面的程序才会被接管，别的完全不受影响".to_string())
+                        .size(p(DEV_TEXT))
+                        .style(TextKind::Muted),
+                    Space::with_height(Length::Fixed(p(6.0))),
+                    row![
+                        text_input("填进程号（如 2481）或程序名（如 chrome）", &self.pid_input)
+                            .size(p(DEV_TEXT))
+                            .padding(p(DEV_TEXT) * 0.35)
+                            .width(Length::Fill)
+                            .on_input(Message::PidInputChanged),
+                        Space::with_width(Length::Fixed(p(8.0))),
+                        pixel_button(
+                            "放进去",
+                            ButtonKind::Primary,
+                            running.then_some(Message::AddToCgroup),
+                            p(DEV_TEXT)
+                        ),
+                    ]
+                    .align_items(iced::Alignment::Center),
+                    Space::with_height(Length::Fixed(p(6.0))),
+                    text(format!("已经在管的程序：{} 个", self.cgroup_procs.len()))
+                        .size(p(DEV_TEXT))
+                        .style(TextKind::Muted),
+                    text(format!("（{} 里的成员才会被接管）", self.cgroup_path()))
+                        .size(p(DEV_TEXT))
+                        .style(TextKind::Muted),
+                ];
+
+                if running && self.cgroup_procs.is_empty() {
+                    group = group.push(Space::with_height(Length::Fixed(p(4.0))));
+                    group = group.push(
+                        text("现在一个都没管：浏览器要写进来才会走代理".to_string())
+                            .size(p(DEV_TEXT))
+                            .style(TextKind::Red),
+                    );
+                }
+
+                body = body.push(
+                    container(group)
+                        .style(PanelKind::Inset)
+                        .padding(p(10.0))
+                        .width(Length::Fill),
+                );
+            }
         }
-
-        body = body.push(
-            container(group)
-                .style(PanelKind::Inset)
-                .padding(p(10.0))
-                .width(Length::Fill),
-        );
 
         if let Some(config) = &self.config {
             // 代理清单
