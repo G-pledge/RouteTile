@@ -2,7 +2,9 @@ mod dpi;
 mod ipc;
 mod theme;
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::widget::{
+    button, column, container, row, scrollable, text, text_input, tooltip, Space,
+};
 use std::path::{Path, PathBuf};
 use iced::{
     clipboard, Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
@@ -1123,6 +1125,49 @@ impl Application for App {
         .padding([p(8.0), p(12.0)])
         .width(Length::Fill);
 
+        // 操作按钮挪到菜单栏右边：图标 + 悬浮提示
+        let actions = row![
+            icon_action(
+                "▶",
+                if self.start_pending.is_some() {
+                    "等待授权…"
+                } else {
+                    "启动服务"
+                },
+                ButtonKind::Primary,
+                self.can_start().then_some(Message::StartDaemon),
+                p(DEV_TEXT)
+            ),
+            Space::with_width(Length::Fixed(p(4.0))),
+            icon_action(
+                "■",
+                if self.stop_pending { "停止中…" } else { "停止服务" },
+                ButtonKind::Danger,
+                self.can_stop().then_some(Message::StopDaemon),
+                p(DEV_TEXT)
+            ),
+            Space::with_width(Length::Fixed(p(4.0))),
+            icon_action(
+                "↻",
+                "重新载入配置",
+                ButtonKind::Secondary,
+                self.status.running.then_some(Message::ReloadConfig),
+                p(DEV_TEXT)
+            ),
+            Space::with_width(Length::Fixed(p(4.0))),
+            icon_action(
+                "▤",
+                "复制启动命令",
+                ButtonKind::Secondary,
+                self.config_path
+                    .clone()
+                    .map(|path| Message::CopyText(manual_daemon_command(&path))),
+                p(DEV_TEXT)
+            ),
+            Space::with_width(Length::Fixed(p(12.0))),
+        ]
+        .align_items(iced::Alignment::Center);
+
         let tabs = row![
             Space::with_width(Length::Fixed(p(12.0))),
             tab_button(Tab::Dashboard, self.tab, p(DEV_TEXT)),
@@ -1134,6 +1179,8 @@ impl Application for App {
             tab_button(Tab::Connections, self.tab, p(DEV_TEXT)),
             Space::with_width(Length::Fixed(p(6.0))),
             tab_button(Tab::Logs, self.tab, p(DEV_TEXT)),
+            Space::with_width(Length::Fill),
+            actions,
         ]
         .align_items(iced::Alignment::Center);
 
@@ -1188,6 +1235,16 @@ impl Application for App {
 }
 
 impl App {
+    /// 「启动服务」能不能点。
+    fn can_start(&self) -> bool {
+        !self.status.running && self.config.is_some() && self.start_pending.is_none()
+    }
+
+    /// 「停止服务」能不能点。
+    fn can_stop(&self) -> bool {
+        self.status.running && !self.stop_pending
+    }
+
     /// 设备像素 → 逻辑像素。
     fn dev(&self, n: f32) -> f32 {
         n / self.scale
@@ -1223,10 +1280,6 @@ impl App {
         let proxy_count = self.config.as_ref().map_or(0, |c| c.proxies.len());
         let rule_count = self.config.as_ref().map_or(0, |c| c.rules.len());
 
-        // 按钮只有在真能干事的时候才亮：避免点了没反应，也避免重复启动
-        let can_start = !running && self.config.is_some() && self.start_pending.is_none();
-        let can_stop = running && !self.stop_pending;
-        let can_reload = running;
 
         let mut body = column![
             row![
@@ -1261,46 +1314,7 @@ impl App {
                 self.stat_block("代理数", &proxy_count.to_string(), TextKind::Muted),
             ],
             Space::with_height(Length::Fixed(p(8.0))),
-            container(
-                column![
-                    text("操作").size(p(DEV_TEXT)).style(TextKind::Muted),
-                    Space::with_height(Length::Fixed(p(6.0))),
-                    row![
-                        pixel_button(
-                            if self.start_pending.is_some() { "等待授权…" } else { "启动服务" },
-                            ButtonKind::Primary,
-                            can_start.then_some(Message::StartDaemon),
-                            p(DEV_TEXT)
-                        ),
-                        Space::with_width(Length::Fixed(p(8.0))),
-                        pixel_button(
-                            if self.stop_pending { "停止中…" } else { "停止服务" },
-                            ButtonKind::Danger,
-                            can_stop.then_some(Message::StopDaemon),
-                            p(DEV_TEXT)
-                        ),
-                        Space::with_width(Length::Fixed(p(8.0))),
-                        pixel_button(
-                            "重新载入",
-                            ButtonKind::Secondary,
-                            can_reload.then_some(Message::ReloadConfig),
-                            p(DEV_TEXT)
-                        ),
-                        Space::with_width(Length::Fixed(p(8.0))),
-                        pixel_button(
-                            "复制启动命令",
-                            ButtonKind::Secondary,
-                            self.config_path.clone().map(|path| {
-                                Message::CopyText(manual_daemon_command(&path))
-                            }),
-                            p(DEV_TEXT)
-                        ),
-                    ],
-                ],
-            )
-            .style(PanelKind::Inset)
-            .padding(p(10.0))
-            .width(Length::Fill),
+
         ];
 
         if let Some((message, kind)) = &self.notice {
@@ -1326,7 +1340,7 @@ impl App {
                     "配置里还没有代理服务器：先去「代理」页加一个".to_string()
                 }
                 (Some(_), false) => {
-                    "点「启动服务」会弹出系统密码框；不行就复制命令到终端跑".to_string()
+                    "点右上角 ▶ 会弹出系统密码框；不行就用 ▤ 复制命令到终端跑".to_string()
                 }
                 (Some(_), true) => "● 守护进程在线，规则已在内核层生效".to_string(),
             }
@@ -2040,6 +2054,34 @@ fn describe_write_error(path: &Path, error: &std::io::Error) -> String {
     } else {
         format!("写入 {} 失败: {}", path.display(), error)
     }
+}
+
+/// 菜单栏右侧的图标按钮：鼠标悬浮才显示名字。
+fn icon_action(
+    glyph: &'static str,
+    hint: &str,
+    kind: ButtonKind,
+    message: Option<Message>,
+    size: f32,
+) -> El<'static> {
+    let icon = button(text(glyph.to_string()).size(size))
+        .padding([size * 0.30, size * 0.45])
+        .style(kind);
+
+    let icon: El<'static> = match message {
+        Some(message) => icon.on_press(message).into(),
+        None => icon.into(),
+    };
+
+    tooltip(
+        icon,
+        text(hint.to_string()).size(size).style(TextKind::Inherit),
+        tooltip::Position::Bottom,
+    )
+    .gap(size * 0.2)
+    .padding(size * 0.4)
+    .style(PanelKind::Accent)
+    .into()
 }
 
 fn pixel_button(
