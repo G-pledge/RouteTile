@@ -1,8 +1,11 @@
+mod ipc;
+
 use iced::{
-    widget::{button, column, container, row, scrollable, text, text_input},
+    widget::{button, column, container, row, scrollable, text},
     Application, Command, Element, Length, Settings, Theme, Size,
 };
 use routetile_core::Config;
+use ipc::{IpcClient, IpcMessage};
 
 pub fn main() -> iced::Result {
     RouteTileGui::run(Settings {
@@ -20,6 +23,8 @@ enum Message {
     ConfigLoaded(Result<Config, String>),
     StartDaemon,
     StopDaemon,
+    StatusUpdate(Result<(bool, usize, usize), String>),
+    Tick,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +41,8 @@ struct RouteTileGui {
     config: Option<Config>,
     connections_count: usize,
     processed_count: usize,
+    ipc_client: IpcClient,
+    error_message: Option<String>,
 }
 
 impl Application for RouteTileGui {
@@ -45,6 +52,8 @@ impl Application for RouteTileGui {
     type Flags = ();
 
     fn new(_flags: ()) -> (Self, Command<Message>) {
+        let ipc_client = IpcClient::new("/var/run/routetile.sock".to_string());
+        
         (
             Self {
                 current_tab: Tab::Dashboard,
@@ -52,8 +61,13 @@ impl Application for RouteTileGui {
                 config: None,
                 connections_count: 0,
                 processed_count: 0,
+                ipc_client,
+                error_message: None,
             },
-            Command::perform(load_config(), Message::ConfigLoaded),
+            Command::batch(vec![
+                Command::perform(load_config(), Message::ConfigLoaded),
+                Command::perform(async { }, |_| Message::Tick),
+            ]),
         )
     }
 
@@ -68,17 +82,50 @@ impl Application for RouteTileGui {
             }
             Message::ConfigLoaded(result) => {
                 match result {
-                    Ok(config) => self.config = Some(config),
-                    Err(_) => {}
+                    Ok(config) => {
+                        self.config = Some(config);
+                        self.error_message = None;
+                    }
+                    Err(e) => {
+                        self.error_message = Some(format!("加载配置失败: {}", e));
+                    }
                 }
             }
             Message::StartDaemon => {
-                // TODO: 启动 daemon
+                // TODO: 启动 daemon 进程
                 self.daemon_running = true;
             }
             Message::StopDaemon => {
-                // TODO: 停止 daemon
+                // TODO: 停止 daemon 进程
                 self.daemon_running = false;
+            }
+            Message::StatusUpdate(result) => {
+                match result {
+                    Ok((running, connections, processed)) => {
+                        self.daemon_running = running;
+                        self.connections_count = connections;
+                        self.processed_count = processed;
+                        self.error_message = None;
+                    }
+                    Err(_) => {
+                        // daemon 未运行或连接失败
+                        self.daemon_running = false;
+                    }
+                }
+                // 1 秒后再次更新
+                return Command::perform(
+                    async {
+                        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                    },
+                    |_| Message::Tick,
+                );
+            }
+            Message::Tick => {
+                let client = self.ipc_client.clone();
+                return Command::perform(
+                    async move { client.get_status().await.map_err(|e| e.to_string()) },
+                    Message::StatusUpdate,
+                );
             }
         }
         Command::none()
@@ -136,7 +183,7 @@ impl RouteTileGui {
         let proxy_count = self.config.as_ref().map(|c| c.proxies.len()).unwrap_or(0);
         let rule_count = self.config.as_ref().map(|c| c.rules.len()).unwrap_or(0);
 
-        column![
+        let mut content = column![
             text("RouteTile 守护进程").size(32),
             text(format!("状态：{}", status_text)).size(20),
             control_button,
@@ -146,8 +193,13 @@ impl RouteTileGui {
             text(format!("活跃连接：{}", self.connections_count)).size(16),
             text(format!("已处理：{} 个连接", self.processed_count)).size(16),
         ]
-        .spacing(15)
-        .into()
+        .spacing(15);
+
+        if let Some(err) = &self.error_message {
+            content = content.push(text(err).size(14));
+        }
+
+        content.into()
     }
 
     fn rules_view(&self) -> Element<Message> {
