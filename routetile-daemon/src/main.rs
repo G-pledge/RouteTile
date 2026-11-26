@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
     
     // 启动事件处理循环
     tokio::select! {
-        result = bpf.run_event_loop() => {
+        result = bpf.run_event_loop(config.clone()) => {
             error!("BPF 事件循环退出: {:?}", result);
         }
         result = ipc_server.run() => {
