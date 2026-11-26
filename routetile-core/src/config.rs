@@ -52,11 +52,31 @@ pub struct Rule {
 
 /// 规则动作（可以引用命名代理）
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "UPPERCASE")]
+#[serde(untagged)]
 pub enum RuleAction {
-    Direct,
-    Proxy { name: String },
-    Reject,
+    Simple(String),  // "Direct" 或 "Reject"
+    Proxy { Proxy: String },  // { Proxy = "proxy-name" }
+}
+
+impl RuleAction {
+    pub fn to_action(&self, proxies: &[NamedProxy]) -> ProxyAction {
+        match self {
+            RuleAction::Simple(s) if s == "Direct" => ProxyAction::Direct,
+            RuleAction::Simple(s) if s == "Reject" => ProxyAction::Reject,
+            RuleAction::Proxy { Proxy: name } => {
+                proxies
+                    .iter()
+                    .find(|p| p.name == *name)
+                    .map(|p| ProxyAction::Proxy(ProxyTarget {
+                        addr: p.addr,
+                        proxy_type: p.proxy_type,
+                        auth: p.auth.clone(),
+                    }))
+                    .unwrap_or(ProxyAction::Direct)
+            }
+            _ => ProxyAction::Direct,
+        }
+    }
 }
 
 impl Config {
@@ -77,7 +97,7 @@ impl Config {
             self.proxies.iter().map(|p| p.name.as_str()).collect();
         
         for rule in &self.rules {
-            if let RuleAction::Proxy { name } = &rule.action {
+            if let RuleAction::Proxy { Proxy: name } = &rule.action {
                 anyhow::ensure!(
                     proxy_names.contains(name.as_str()),
                     "规则引用了不存在的代理: {}",
@@ -91,21 +111,7 @@ impl Config {
 
     /// 解析规则动作为具体的 ProxyAction
     pub fn resolve_action(&self, action: &RuleAction) -> ProxyAction {
-        match action {
-            RuleAction::Direct => ProxyAction::Direct,
-            RuleAction::Reject => ProxyAction::Reject,
-            RuleAction::Proxy { name } => {
-                self.proxies
-                    .iter()
-                    .find(|p| p.name == *name)
-                    .map(|p| ProxyAction::Proxy(ProxyTarget {
-                        addr: p.addr,
-                        proxy_type: p.proxy_type,
-                        auth: p.auth.clone(),
-                    }))
-                    .unwrap_or(ProxyAction::Direct) // 不应该发生（validate 已检查）
-            }
-        }
+        action.to_action(&self.proxies)
     }
 }
 
@@ -120,8 +126,7 @@ socket_path = "/var/run/routetile.sock"
 log_level = "info"
 
 # 默认动作（所有规则都不匹配时）
-[default_action]
-type = "DIRECT"
+default_action = "Direct"
 
 # 代理服务器定义
 [[proxies]]
@@ -140,7 +145,7 @@ name = "内网直连"
 matches = [
     { IpCidr = "10.0.0.0/8" },
 ]
-action = { type = "DIRECT" }
+action = "Direct"
 
 [[rules]]
 name = "本地直连"
@@ -148,14 +153,14 @@ matches = [
     { IpCidr = "127.0.0.0/8" },
     { IpCidr = "192.168.0.0/16" },
 ]
-action = { type = "DIRECT" }
+action = "Direct"
 
 [[rules]]
 name = "GitHub 走代理"
 matches = [
     { DomainSuffix = "github.com" },
 ]
-action = { type = "PROXY", name = "local-proxy" }
+action = { Proxy = "local-proxy" }
 
 [[rules]]
 name = "Google 走代理"
@@ -163,7 +168,7 @@ matches = [
     { DomainSuffix = "google.com" },
     { DomainSuffix = "googleapis.com" },
 ]
-action = { type = "PROXY", name = "local-proxy" }
+action = { Proxy = "local-proxy" }
 
 [[rules]]
 name = "拒绝广告"
@@ -171,7 +176,7 @@ matches = [
     { DomainKeyword = "ads" },
     { DomainKeyword = "tracker" },
 ]
-action = { type = "REJECT" }
+action = "Reject"
 "##.to_string()
 }
 

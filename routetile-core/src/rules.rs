@@ -67,8 +67,8 @@ impl RuleEngine {
             MatchPattern::DomainSuffix(suffix) => {
                 let dest_lower = conn.destination.to_lowercase();
                 let suffix_lower = suffix.to_lowercase();
-                dest_lower.ends_with(&suffix_lower)
-                    || dest_lower.ends_with(&format!(".{}", suffix_lower))
+                // 完全匹配或作为子域名
+                dest_lower == suffix_lower || dest_lower.ends_with(&format!(".{}", suffix_lower))
             }
             MatchPattern::DomainKeyword(keyword) => {
                 conn.destination.to_lowercase().contains(&keyword.to_lowercase())
@@ -101,7 +101,7 @@ mod tests {
             rules: vec![Rule {
                 name: Some("test".into()),
                 matches: vec![MatchPattern::DomainSuffix("example.com".into())],
-                action: RuleAction::Direct,
+                action: RuleAction::Simple("Direct".into()),
             }],
             default_action: ProxyAction::Reject,
             socket_path: "".into(),
@@ -130,7 +130,7 @@ mod tests {
         let result = engine.match_connection(&conn2);
         assert!(matches!(result.action, ProxyAction::Direct));
 
-        // 不应该匹配
+        // 不应该匹配（前缀不带点）
         let conn3 = ConnectionInfo {
             destination: "notexample.com".into(),
             port: 443,
@@ -148,7 +148,7 @@ mod tests {
             rules: vec![Rule {
                 name: Some("test".into()),
                 matches: vec![MatchPattern::IpCidr("192.168.0.0/16".parse().unwrap())],
-                action: RuleAction::Direct,
+                action: RuleAction::Simple("Direct".into()),
             }],
             default_action: ProxyAction::Reject,
             socket_path: "".into(),
