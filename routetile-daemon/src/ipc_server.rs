@@ -4,6 +4,7 @@ use routetile_core::{Config, ConnectionInfo, ConnectionRecord, RuleEngine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use tokio::sync::Notify;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
@@ -32,12 +33,16 @@ pub enum IpcMessage {
     ConnectionEvent { conn: ConnectionInfo },
     /// 重新加载配置
     ReloadConfig,
+    /// 请求守护进程退出（图形界面的「停止服务」）
+    Shutdown,
     /// 响应（通用）
     Response { success: bool, message: String },
 }
 
 pub struct IpcServer {
     listener: UnixListener,
+    /// 收到 Shutdown 时唤醒主循环
+    shutdown: Arc<Notify>,
     engine: Arc<RwLock<RuleEngine>>,
     stats: SharedStats,
     recent: Arc<Recent>,
@@ -51,6 +56,7 @@ impl IpcServer {
         stats: SharedStats,
         recent: Arc<Recent>,
         config_path: impl Into<PathBuf>,
+        shutdown: Arc<Notify>,
     ) -> Result<Self> {
         let path = Path::new(socket_path);
         if let Some(parent) = path.parent() {
@@ -73,6 +79,7 @@ impl IpcServer {
 
         Ok(Self {
             listener,
+            shutdown,
             engine,
             stats,
             recent,
@@ -122,9 +129,18 @@ impl IpcServer {
                 }
             };
 
+            let wants_shutdown = matches!(message, IpcMessage::Shutdown);
+
             let response = self.process_message(message);
             let response_json = serde_json::to_string(&response)? + "\n";
             writer.write_all(response_json.as_bytes()).await?;
+
+            if wants_shutdown {
+                // 先把「正在退出」回给界面，再叫醒主循环
+                info!("收到界面停止请求，通知主循环退出");
+                self.shutdown.notify_waiters();
+                break;
+            }
         }
 
         Ok(())
@@ -145,6 +161,10 @@ impl IpcServer {
             }
             IpcMessage::ConnectionsRequest => IpcMessage::ConnectionsResponse {
                 conns: self.recent.snapshot(),
+            },
+            IpcMessage::Shutdown => IpcMessage::Response {
+                success: true,
+                message: "守护进程正在退出，防火墙规则会一并清理".to_string(),
             },
             IpcMessage::ReloadConfig => match self.reload() {
                 Ok(counts) => IpcMessage::Response {

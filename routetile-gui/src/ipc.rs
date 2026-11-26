@@ -39,6 +39,8 @@ pub enum IpcMessage {
     ConnectionEvent { conn: ConnectionInfo },
     /// 重新加载配置
     ReloadConfig,
+    /// 请求守护进程退出
+    Shutdown,
     /// 响应（通用）
     Response { success: bool, message: String },
 }
@@ -91,6 +93,22 @@ impl IpcClient {
                 rejected,
             }),
             IpcMessage::Response { message, .. } => anyhow::bail!("{}", message),
+            _ => anyhow::bail!("意外的响应类型"),
+        }
+    }
+
+    /// 请求守护进程退出（会顺带清理防火墙规则）
+    pub async fn shutdown(&self) -> Result<String> {
+        let response = self.send_message(&IpcMessage::Shutdown).await?;
+
+        match response {
+            IpcMessage::Response { success, message } => {
+                if success {
+                    Ok(message)
+                } else {
+                    anyhow::bail!("{}", message)
+                }
+            }
             _ => anyhow::bail!("意外的响应类型"),
         }
     }

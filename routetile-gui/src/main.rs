@@ -3,8 +3,10 @@ mod ipc;
 mod theme;
 
 use iced::widget::{button, column, container, row, scrollable, text, Space};
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
 use iced::{
-    Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
+    clipboard, Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
 };
 use routetile_core::config::RuleAction;
 use routetile_core::types::{ConnectionRecord, MatchPattern, ProxyAction};
@@ -45,7 +47,10 @@ pub fn main() -> iced::Result {
 #[derive(Debug, Clone)]
 enum Message {
     TabSelected(Tab),
-    ConfigLoaded(Result<Config, String>),
+    ConfigLoaded(Result<(Config, PathBuf), String>),
+    StartFinished(Result<(), String>),
+    StopFinished(Result<String, String>),
+    CopyText(String),
     StartDaemon,
     StopDaemon,
     ReloadConfig,
@@ -79,6 +84,20 @@ struct App {
     tab: Tab,
     status: Status,
     config: Option<Config>,
+    /// 配置文件实际路径（启动守护进程时要用）
+    config_path: Option<PathBuf>,
+    /// 点了「启动服务」后开始计时，超时还没上线就提示手动命令
+    start_pending: Option<std::time::Instant>,
+    /// 「停止服务」请求已发出，等守护进程消失
+    stop_pending: bool,
+    /// 守护进程已答应退出，等它真的消失后给一句绿色确认
+    stop_requested: bool,
+    /// 界面启动时刻（自测用）
+    started_at: std::time::Instant,
+    /// 自测用的自动停止已经触发过
+    auto_stop_done: bool,
+    /// 自测用的自动启动已经触发过
+    auto_start_done: bool,
     connections: Vec<ConnectionRecord>,
     ipc: IpcClient,
     socket_path: String,
@@ -99,6 +118,13 @@ impl Application for App {
                 tab: initial_tab(),
                 status: Status::default(),
                 config: None,
+                config_path: None,
+                start_pending: None,
+                stop_pending: false,
+                stop_requested: false,
+                started_at: std::time::Instant::now(),
+                auto_stop_done: false,
+                auto_start_done: false,
                 connections: Vec::new(),
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
@@ -125,14 +151,16 @@ impl Application for App {
                 self.tab = tab;
             }
             Message::ConfigLoaded(result) => match result {
-                Ok(config) => {
+                Ok((config, path)) => {
+                    self.config_path = Some(path.clone());
                     // 配置文件说了算：socket 路径可能不是默认值
                     self.socket_path = config.socket_path.clone();
                     self.ipc = IpcClient::new(self.socket_path.clone());
                     self.log(
                         "CONF",
                         &format!(
-                            "配置读取成功：{} 个代理 / {} 条规则",
+                            "配置读取成功（{}）：{} 个代理 / {} 条规则",
+                            path.display(),
                             config.proxies.len(),
                             config.rules.len()
                         ),
@@ -146,18 +174,81 @@ impl Application for App {
                 }
             },
             Message::StartDaemon => {
-                self.log("WM", "启动请求被拒绝：图形界面无法提权");
-                self.notice = Some((
-                    "启动需要 root 权限，请在终端执行 sudo routetile-daemon".to_string(),
-                    TextKind::Gold,
-                ));
+                let Some(config_path) = self.config_path.clone() else {
+                    self.notice = Some((
+                        "还没有配置文件，先跑 routetile-cli gen-config".to_string(),
+                        TextKind::Red,
+                    ));
+                    return Command::none();
+                };
+
+                let manual = manual_daemon_command(&config_path);
+                self.start_pending = Some(std::time::Instant::now());
+
+                return Command::perform(
+                    start_daemon(config_path),
+                    move |result| match result {
+                        Ok(()) => Message::StartFinished(Ok(())),
+                        Err(e) => Message::StartFinished(Err(format!("{}|{}", e, manual))),
+                    },
+                );
             }
+            Message::StartFinished(result) => match result {
+                Ok(()) => {
+                    self.log("WM", "已弹出系统密码框，等待输入密码");
+                    self.notice = Some((
+                        "已弹出系统密码框，输入密码后守护进程会自动上线".to_string(),
+                        TextKind::Gold,
+                    ));
+                }
+                Err(reason) => {
+                    // 失败原因 | 手动命令
+                    let mut parts = reason.splitn(2, '|');
+                    let why = parts.next().unwrap_or("未知原因").to_string();
+                    let manual = parts.next().unwrap_or_default().to_string();
+
+                    self.start_pending = None;
+                    self.log("WM", &format!("自动启动失败：{}", why));
+                    self.notice = Some((
+                        format!("自动启动失败：{}。手动命令：{}", why, manual),
+                        TextKind::Red,
+                    ));
+                }
+            },
             Message::StopDaemon => {
-                self.log("WM", "停止请求被拒绝：图形界面无法提权");
-                self.notice = Some((
-                    "停止守护进程请在终端执行 sudo systemctl stop routetile".to_string(),
-                    TextKind::Gold,
-                ));
+                if self.stop_pending {
+                    return Command::none();
+                }
+                let client = self.ipc.clone();
+                self.stop_pending = true;
+                self.log("IPC", "请求守护进程停止");
+
+                return Command::perform(
+                    async move { client.shutdown().await.map_err(|e| e.to_string()) },
+                    Message::StopFinished,
+                );
+            }
+            Message::StopFinished(result) => {
+                self.stop_pending = false;
+                match result {
+                    Ok(message) => {
+                        self.log("IPC", &message);
+                        self.stop_requested = true;
+                        self.notice = Some((message, TextKind::Gold));
+                    }
+                    Err(e) => {
+                        self.stop_requested = false;
+                        self.log("IPC", &format!("停止失败：{}", e));
+                        self.notice = Some((
+                            format!("停止失败：{}。可以手动 pkill routetile-daemon", e),
+                            TextKind::Red,
+                        ));
+                    }
+                }
+            }
+            Message::CopyText(what) => {
+                self.log("UI", &format!("已复制：{}", what));
+                return clipboard::write(what);
             }
             Message::ReloadConfig => {
                 let client = self.ipc.clone();
@@ -182,13 +273,40 @@ impl Application for App {
                 match result {
                     Ok(status) => {
                         if status.running && !self.status.running {
+                            // 下面那行状态提示已经说了「在线」，这里不再重复
                             self.log("IPC", "已连接到守护进程");
+                            self.notice = None;
+                        }
+                        if status.running {
+                            self.start_pending = None;
                         }
                         self.status = status;
                     }
                     Err(_) => {
                         if self.status.running {
                             self.log("IPC", "与守护进程失去联系");
+                        }
+                        if self.stop_requested {
+                            // 答应退出之后真的失联了，才算停成功
+                            self.stop_requested = false;
+                            self.stop_pending = false;
+                            self.notice = Some((
+                                "守护进程已停止，防火墙规则已清理".to_string(),
+                                TextKind::Green,
+                            ));
+                        }
+                        if let Some(started) = self.start_pending {
+                            if started.elapsed().as_secs() >= 10 {
+                                self.start_pending = None;
+                                self.log("WM", "等了 10 秒仍未上线，可能授权被取消");
+                                self.notice = Some((
+                                    format!(
+                                        "等了 10 秒还没上线：可能取消了密码框，也可能启动报错。原因看 {}，手动命令在下面",
+                                        daemon_log_path().display()
+                                    ),
+                                    TextKind::Red,
+                                ));
+                            }
                         }
                         self.status = Status::default();
                     }
@@ -201,6 +319,56 @@ impl Application for App {
                 );
             }
             Message::Tick => {
+                // 自测用：ROUTETILE_AUTOSTART_MS=2000 时自动点一次「启动服务」，
+                // 用来验证提权启动这条链路（会真的弹系统密码框）。
+                if let Ok(ms) = std::env::var("ROUTETILE_AUTOSTART_MS") {
+                    if let Ok(ms) = ms.parse::<u64>() {
+                        if !self.status.running
+                            && self.start_pending.is_none()
+                            && !self.auto_start_done
+                            && self.started_at.elapsed().as_millis() as u64 >= ms
+                        {
+                            self.auto_start_done = true;
+                            self.log("TEST", "自测：模拟点击「启动服务」");
+
+                            let start = self.update(Message::StartDaemon);
+                            let next_tick = Command::perform(
+                                async {
+                                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                                },
+                                |_| Message::Tick,
+                            );
+                            return Command::batch(vec![start, next_tick]);
+                        }
+                    }
+                }
+
+                // 自测用：ROUTETILE_AUTOSTOP_MS=3000 时自动点一次「停止服务」，
+                // 这样无人值守也能验证停止链路是否真的通到守护进程。
+                if let Ok(ms) = std::env::var("ROUTETILE_AUTOSTOP_MS") {
+                    if let Ok(ms) = ms.parse::<u64>() {
+                        if self.status.running
+                            && !self.stop_pending
+                            && self.started_at.elapsed().as_millis() as u64 >= ms
+                            && !self.auto_stop_done
+                        {
+                            self.auto_stop_done = true;
+                            self.log("TEST", "自测：模拟点击「停止服务」");
+
+                            // 注意：不能在这里直接 return，否则会丢掉下一秒的轮询，
+                            // 界面就会卡在旧状态上不动。
+                            let stop = self.update(Message::StopDaemon);
+                            let next_tick = Command::perform(
+                                async {
+                                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                                },
+                                |_| Message::Tick,
+                            );
+                            return Command::batch(vec![stop, next_tick]);
+                        }
+                    }
+                }
+
                 let client = self.ipc.clone();
                 let client2 = self.ipc.clone();
                 return Command::batch(vec![
@@ -343,6 +511,11 @@ impl App {
         let proxy_count = self.config.as_ref().map_or(0, |c| c.proxies.len());
         let rule_count = self.config.as_ref().map_or(0, |c| c.rules.len());
 
+        // 按钮只有在真能干事的时候才亮：避免点了没反应，也避免重复启动
+        let can_start = !running && self.config.is_some() && self.start_pending.is_none();
+        let can_stop = running && !self.stop_pending;
+        let can_reload = running;
+
         let mut body = column![
             row![
                 self.stat_block(
@@ -376,23 +549,32 @@ impl App {
                     Space::with_height(Length::Fixed(p(6.0))),
                     row![
                         pixel_button(
-                            "启动服务",
+                            if self.start_pending.is_some() { "等待授权…" } else { "启动服务" },
                             ButtonKind::Primary,
-                            Some(Message::StartDaemon),
+                            can_start.then_some(Message::StartDaemon),
                             p(DEV_TEXT)
                         ),
                         Space::with_width(Length::Fixed(p(8.0))),
                         pixel_button(
-                            "停止服务",
+                            if self.stop_pending { "停止中…" } else { "停止服务" },
                             ButtonKind::Danger,
-                            Some(Message::StopDaemon),
+                            can_stop.then_some(Message::StopDaemon),
                             p(DEV_TEXT)
                         ),
                         Space::with_width(Length::Fixed(p(8.0))),
                         pixel_button(
                             "重新载入",
                             ButtonKind::Secondary,
-                            Some(Message::ReloadConfig),
+                            can_reload.then_some(Message::ReloadConfig),
+                            p(DEV_TEXT)
+                        ),
+                        Space::with_width(Length::Fixed(p(8.0))),
+                        pixel_button(
+                            "复制启动命令",
+                            ButtonKind::Secondary,
+                            self.config_path.clone().map(|path| {
+                                Message::CopyText(manual_daemon_command(&path))
+                            }),
                             p(DEV_TEXT)
                         ),
                     ],
@@ -414,15 +596,32 @@ impl App {
         }
 
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-        body = body.push(container(
-            text(match (&self.config, running) {
-                (None, _) => "$ routetile-cli gen-config   # 先生成配置文件",
-                (Some(_), false) => "$ sudo routetile-daemon --config config.toml",
-                (Some(_), true) => "● 守护进程在线，规则已在内核层生效",
-            })
-            .size(p(DEV_TEXT))
-            .style(TextKind::Muted),
-        ));
+
+        let hint = if self.start_pending.is_some() {
+            "正在等待系统密码框：输入密码后守护进程几秒内上线".to_string()
+        } else if self.stop_pending {
+            "正在通知守护进程退出，防火墙规则会一并清理".to_string()
+        } else {
+            match (&self.config, running) {
+                (None, _) => "$ routetile-cli gen-config   # 先生成配置文件".to_string(),
+                (Some(_), false) => {
+                    "点「启动服务」会弹出系统密码框；不行就复制命令到终端跑".to_string()
+                }
+                (Some(_), true) => "● 守护进程在线，规则已在内核层生效".to_string(),
+            }
+        };
+        body = body.push(container(text(hint).size(p(DEV_TEXT)).style(TextKind::Muted)));
+
+        if let Some(path) = &self.config_path {
+            if !running {
+                body = body.push(Space::with_height(Length::Fixed(p(4.0))));
+                body = body.push(container(
+                    text(format!("$ {}", manual_daemon_command(path)))
+                        .size(p(DEV_TEXT))
+                        .style(TextKind::Muted),
+                ));
+            }
+        }
 
         if let Some(config) = &self.config {
             // 代理清单
@@ -679,12 +878,12 @@ fn tab_button(tab: Tab, current: Tab, size: f32) -> El<'static> {
 }
 
 fn pixel_button(
-    label: &'static str,
+    label: impl Into<String>,
     kind: ButtonKind,
     message: Option<Message>,
     size: f32,
 ) -> El<'static> {
-    let btn = button(text(label).size(size))
+    let btn = button(text(label.into()).size(size))
         .padding([size * 0.30, size * 0.50])
         .style(kind);
 
@@ -750,8 +949,120 @@ fn initial_tab() -> Tab {
     }
 }
 
-async fn load_config() -> Result<Config, String> {
-    Config::from_file("config.toml")
-        .or_else(|_| Config::from_file("/etc/routetile/config.toml"))
-        .map_err(|e| e.to_string())
+/// 用户级配置路径。
+fn default_config_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".config")
+        .join("routetile")
+        .join("config.toml")
+}
+
+/// 依次尝试的配置路径。
+fn candidate_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    if let Ok(explicit) = std::env::var("ROUTETILE_CONFIG") {
+        paths.push(PathBuf::from(explicit));
+    }
+
+    // 当前目录优先：在仓库里开发时不用装到系统目录
+    paths.push(PathBuf::from("config.toml"));
+    paths.push(default_config_path());
+    paths.push(PathBuf::from("/etc/routetile/config.toml"));
+
+    paths
+}
+
+async fn load_config() -> Result<(Config, PathBuf), String> {
+    let mut tried = Vec::new();
+
+    for path in candidate_paths() {
+        if !path.exists() {
+            tried.push(format!("{}（不存在）", path.display()));
+            continue;
+        }
+
+        match Config::from_file(&path) {
+            // 转成绝对路径：启动守护进程时 cwd 已不是界面进程的 cwd
+            Ok(config) => {
+                let absolute = std::fs::canonicalize(&path).unwrap_or(path);
+                return Ok((config, absolute));
+            }
+            Err(e) => tried.push(format!("{}（{}）", path.display(), e)),
+        }
+    }
+
+    Err(format!("找不到可用的配置文件，试过：{}", tried.join("；")))
+}
+
+/// 守护进程可执行文件的位置：优先找界面旁边的同目录文件。
+fn daemon_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("routetile-daemon");
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+    PathBuf::from("routetile-daemon")
+}
+
+/// 守护进程的日志文件：自动启动失败时靠它看原因。
+fn daemon_log_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".cache")
+        .join("routetile")
+        .join("daemon.log")
+}
+
+/// 手动启动守护进程的命令。
+fn manual_daemon_command(config_path: &Path) -> String {
+    format!(
+        "sudo {} --config {}",
+        daemon_binary().display(),
+        config_path.display()
+    )
+}
+
+/// 通过系统授权窗口（pkexec）启动守护进程。
+async fn start_daemon(config_path: PathBuf) -> Result<(), String> {
+    let binary = daemon_binary();
+    if !binary.exists() {
+        return Err(format!("找不到守护进程程序 {}", binary.display()));
+    }
+
+    let log_path = daemon_log_path();
+    if let Some(dir) = log_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了日志目录: {}", e))?;
+    }
+
+    let open_log = || {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| format!("打不开日志 {}: {}", log_path.display(), e))
+    };
+
+    let stdout = open_log()?;
+    let stderr = open_log()?;
+
+    // 不要把 stdin 交给子进程，否则密码提示可能抢走界面
+    std::process::Command::new("pkexec")
+        .arg(&binary)
+        .arg("--config")
+        .arg(&config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .map(|_child| ())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("系统里没有 pkexec（缺少提权工具），日志 {}", log_path.display())
+            } else {
+                format!("调用 pkexec 失败: {}", e)
+            }
+        })
 }

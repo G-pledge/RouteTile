@@ -15,12 +15,20 @@
 sudo ./target/release/routetile-daemon --config config.toml
 ```
 
+默认只接管 `/sys/fs/cgroup/routetile` 这个专用子组（不存在会自动建），
+不会把整台机器的流量一起吞掉。要代理哪个程序，就在那个程序的终端里执行：
+
+```bash
+echo $$ | sudo tee /sys/fs/cgroup/routetile/cgroup.procs
+```
+
 ### 4. 启动 GUI
 ```bash
 ./target/release/routetile-gui
 ```
 
-GUI 会自动连接到 daemon 并显示实时状态。
+GUI 会自动连接到 daemon 并显示实时状态。界面上的「启动服务」也会用同一个默认
+子组去起守护进程，所以按完按钮同样要用上面那条命令把程序放进去。
 
 ## 功能说明
 
@@ -58,13 +66,30 @@ ROUTETILE_TAB=rules ./target/release/routetile-gui
 
 # 屏幕缩放识别不准时手动指定
 ROUTETILE_SCALE=1.25 ./target/release/routetile-gui
+
+# 自测用：自动点一次「启动服务」/「停止服务」，便于无人值守验证链路
+ROUTETILE_AUTOSTART_MS=2000 ./target/release/routetile-gui
+ROUTETILE_AUTOSTOP_MS=8000 ./target/release/routetile-gui
 ```
 
 界面用 12px 点阵字体，所以字号只有 12 的整数倍才锐利；
 界面上能看到的数字全部来自守护进程，不连接守护进程时显示「未连接」。
 
-`启动服务` / `停止服务` 两个按钮不会自己提权，点了只会提示该执行的命令；
-`重新载入` 会通过 IPC 让守护进程重读配置文件，这个是真动作。
+仪表盘上的操作按钮都是真动作，且只在该能用的时候才亮：
+
+| 按钮 | 干了什么 | 什么时候可点 |
+|---|---|---|
+| 启动服务 | 用 `pkexec` 弹系统密码框，输密码后以 root 起守护进程 | 守护进程不在、且已有配置 |
+| 停止服务 | 通过 IPC 让守护进程自己退出，防火墙规则和 socket 一并清掉 | 守护进程在线 |
+| 重新载入 | 通过 IPC 让守护进程重读配置文件，规则立即生效 | 守护进程在线 |
+| 复制启动命令 | 把一个等价的手动 `sudo ...` 命令复制到剪贴板 | 已有配置 |
+
+自动启动失败（取消密码框、没有 pkexec、守护进程报错）时有两种反馈：
+按钮会显示「等待授权…」，10 秒还没上线就给红字提示，并指出日志位置
+`~/.cache/routetile/daemon.log`；界面上同步显示手动命令，可直接点「复制启动命令」。
+
+界面启动时会依次尝试这些配置路径：`$ROUTETILE_CONFIG` → `./config.toml`
+→ `~/.config/routetile/config.toml` → `/etc/routetile/config.toml`。
 
 ## 真机验证转发（需要 root）
 

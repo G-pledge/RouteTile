@@ -21,8 +21,9 @@ struct Args {
     #[arg(short, long, default_value = "/etc/routetile/config.toml")]
     config: PathBuf,
 
-    /// cgroup 路径（要代理的进程组）
-    #[arg(short = 'g', long, default_value = "/sys/fs/cgroup")]
+    /// cgroup 路径（要代理的进程组）。默认只用专用子组，
+    /// 避免把整台机器的流量一起接管
+    #[arg(short = 'g', long, default_value = "/sys/fs/cgroup/routetile")]
     cgroup: PathBuf,
 
     /// 本地中继监听端口
@@ -58,6 +59,17 @@ async fn main() -> Result<()> {
     info!("配置文件: {:?}", args.config);
     info!("cgroup 路径: {:?}", args.cgroup);
     info!("IPC socket: {}", config.socket_path);
+
+    // 子组不存在就建出来，否则第一次用还要手动 mkdir
+    if !args.cgroup.exists() {
+        std::fs::create_dir_all(&args.cgroup)
+            .with_context(|| format!("创建 cgroup 目录失败: {:?}", args.cgroup))?;
+        info!("已创建 cgroup: {:?}", args.cgroup);
+    }
+    info!(
+        "把要代理的程序放进路由组： echo $$ | sudo tee {}/cgroup.procs",
+        args.cgroup.display()
+    );
 
     // 加载并附加 BPF 程序
     let bpf = bpf_manager::BpfManager::new(&args.cgroup, config.clone())
@@ -97,6 +109,9 @@ async fn main() -> Result<()> {
         std::time::Duration::from_millis(args.sniff_ms),
     );
 
+    // 界面点「停止服务」时用它叫醒主循环
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+
     // 启动 IPC 服务器
     let ipc_server = ipc_server::IpcServer::new(
         &socket_path,
@@ -104,6 +119,7 @@ async fn main() -> Result<()> {
         Arc::clone(&stats),
         Arc::clone(&recent),
         &args.config,
+        Arc::clone(&shutdown),
     )
     .context("创建 IPC 服务器失败")?;
 
@@ -127,10 +143,15 @@ async fn main() -> Result<()> {
         _ = tokio::signal::ctrl_c() => {
             info!("收到 Ctrl-C，正在关闭...");
         }
+        _ = shutdown.notified() => {
+            info!("收到界面停止请求，正在清理并退出...");
+        }
     }
 
-    // 显式清理，保证异常退出也不留脏规则
+    // 显式清理，保证异常退出也不留脏规则和假 socket
     drop(redirect_guard);
+    let _ = std::fs::remove_file(&socket_path);
+    info!("已退出，防火墙规则和 IPC socket 均已清理");
 
     Ok(())
 }
