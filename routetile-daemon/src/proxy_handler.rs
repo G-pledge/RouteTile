@@ -3,7 +3,7 @@ use routetile_core::{ProxyAction, ProxyTarget, ProxyType};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 
 /// 代理处理器
 pub struct ProxyHandler;
