@@ -49,7 +49,7 @@ pub fn main() -> iced::Result {
 #[derive(Debug, Clone)]
 enum Message {
     TabSelected(Tab),
-    ConfigLoaded(Result<(Config, PathBuf), String>),
+    ConfigLoaded(Result<(Config, PathBuf, bool), String>),
     StartFinished(Result<(), String>),
     StopFinished(Result<String, String>),
     CopyText(String),
@@ -326,6 +326,8 @@ struct RuleForm {
     action: ActionKind,
     /// 「走代理」时选中的代理下标
     proxy: usize,
+    /// 自测预填时按名字指定代理，提交前会换成下标
+    proxy_name: Option<String>,
     error: Option<String>,
 }
 
@@ -340,6 +342,7 @@ impl RuleForm {
             }],
             action: ActionKind::Proxy,
             proxy: 0,
+            proxy_name: None,
             error: None,
         }
     }
@@ -371,6 +374,7 @@ impl RuleForm {
                 .collect(),
             action,
             proxy,
+            proxy_name: None,
             error: None,
         }
     }
@@ -389,8 +393,12 @@ impl RuleForm {
             ActionKind::Direct => RuleAction::Simple("Direct".to_string()),
             ActionKind::Reject => RuleAction::Simple("Reject".to_string()),
             ActionKind::Proxy => {
+                let chosen = self.proxy_name.as_ref().and_then(|name| {
+                    proxies.iter().position(|proxy| proxy.name == *name)
+                });
+                let index = chosen.unwrap_or(self.proxy);
                 let proxy = proxies
-                    .get(self.proxy)
+                    .get(index)
                     .ok_or_else(|| "还没有代理服务器可选，先去「代理」页加一个".to_string())?;
                 RuleAction::Proxy {
                     Proxy: proxy.name.clone(),
@@ -447,6 +455,8 @@ struct App {
     auto_stop_done: bool,
     /// 自测用的自动启动已经触发过
     auto_start_done: bool,
+    /// 自测用的自动提交已经触发过
+    auto_submit_done: bool,
     /// 正在编辑的代理表单（None 表示没打开）
     proxy_form: Option<ProxyForm>,
     /// 正在编辑的规则表单
@@ -478,8 +488,12 @@ impl Application for App {
                 started_at: std::time::Instant::now(),
                 auto_stop_done: false,
                 auto_start_done: false,
-                proxy_form: (initial_form() == Some(Tab::Proxies)).then(ProxyForm::blank),
-                rule_form: (initial_form() == Some(Tab::Rules)).then(RuleForm::blank),
+                auto_submit_done: false,
+                proxy_form: prefilled_proxy_form().or_else(|| {
+                    (initial_form() == Some(Tab::Proxies)).then(ProxyForm::blank)
+                }),
+                rule_form: prefilled_rule_form()
+                    .or_else(|| (initial_form() == Some(Tab::Rules)).then(RuleForm::blank)),
                 connections: Vec::new(),
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
@@ -506,7 +520,7 @@ impl Application for App {
                 self.tab = tab;
             }
             Message::ConfigLoaded(result) => match result {
-                Ok((config, path)) => {
+                Ok((config, path, created)) => {
                     self.config_path = Some(path.clone());
                     // 配置文件说了算：socket 路径可能不是默认值
                     self.socket_path = config.socket_path.clone();
@@ -520,8 +534,26 @@ impl Application for App {
                             config.rules.len()
                         ),
                     );
+                    let proxy_count = config.proxies.len();
                     self.config = Some(config);
-                    self.notice = None;
+
+                    if created {
+                        self.log("CONF", "第一次运行：已自动建好配置文件");
+                        self.notice = Some((
+                            format!(
+                                "已经替你建好配置文件：{}。现在去「代理」页加一个代理服务器就能用了",
+                                path.display()
+                            ),
+                            TextKind::Green,
+                        ));
+                    } else if proxy_count == 0 {
+                        self.notice = Some((
+                            "配置里还没有代理服务器，去「代理」页加一个".to_string(),
+                            TextKind::Gold,
+                        ));
+                    } else {
+                        self.notice = None;
+                    }
                 }
                 Err(e) => {
                     self.log("CONF", &format!("配置读取失败：{}", e));
@@ -964,6 +996,38 @@ impl Application for App {
                 );
             }
             Message::Tick => {
+                // 自测用：ROUTETILE_AUTOSUBMIT_MS=2000 时自动点一次表单上的「保存并生效」
+                if let Ok(ms) = std::env::var("ROUTETILE_AUTOSUBMIT_MS") {
+                    if let Ok(ms) = ms.parse::<u64>() {
+                        if !self.auto_submit_done
+                            && self.started_at.elapsed().as_millis() as u64 >= ms
+                        {
+                            let pending = if self.proxy_form.is_some() {
+                                Some(Message::ProxyFormSubmit)
+                            } else if self.rule_form.is_some() {
+                                Some(Message::RuleFormSubmit)
+                            } else {
+                                None
+                            };
+
+                            if let Some(pending) = pending {
+                                self.auto_submit_done = true;
+                                self.log("TEST", "自测：自动提交表单");
+
+                                let submit = self.update(pending);
+                                let next_tick = Command::perform(
+                                    async {
+                                        tokio::time::sleep(tokio::time::Duration::from_secs(1))
+                                            .await;
+                                    },
+                                    |_| Message::Tick,
+                                );
+                                return Command::batch(vec![submit, next_tick]);
+                            }
+                        }
+                    }
+                }
+
                 // 自测用：ROUTETILE_AUTOSTART_MS=2000 时自动点一次「启动服务」，
                 // 用来验证提权启动这条链路（会真的弹系统密码框）。
                 if let Ok(ms) = std::env::var("ROUTETILE_AUTOSTART_MS") {
@@ -1252,6 +1316,9 @@ impl App {
         } else {
             match (&self.config, running) {
                 (None, _) => "$ routetile-cli gen-config   # 先生成配置文件".to_string(),
+                (Some(config), false) if config.proxies.is_empty() => {
+                    "配置里还没有代理服务器：先去「代理」页加一个".to_string()
+                }
                 (Some(_), false) => {
                     "点「启动服务」会弹出系统密码框；不行就复制命令到终端跑".to_string()
                 }
@@ -2038,6 +2105,72 @@ fn describe_match(pattern: &MatchPattern) -> String {
 }
 
 /// 初始标签页，可用 `ROUTETILE_TAB=rules|connections|logs` 指定。
+/// 自测用：`ROUTETILE_FORM_PROXY="名字|地址|Http|用户名|密码"` 预填代理表单。
+fn prefilled_proxy_form() -> Option<ProxyForm> {
+    let raw = std::env::var("ROUTETILE_FORM_PROXY").ok()?;
+    let parts: Vec<&str> = raw.split('|').collect();
+
+    let mut form = ProxyForm::blank();
+    form.name = parts.first().unwrap_or(&"").to_string();
+    form.addr = parts.get(1).unwrap_or(&"").to_string();
+    if let Some(kind) = parts.get(2) {
+        form.kind = if kind.eq_ignore_ascii_case("socks5") {
+            ProxyKind::Socks5
+        } else {
+            ProxyKind::Http
+        };
+    }
+    form.user = parts.get(3).unwrap_or(&"").to_string();
+    form.pass = parts.get(4).unwrap_or(&"").to_string();
+
+    Some(form)
+}
+
+/// 自测用：`ROUTETILE_FORM_RULE="名字|域名后缀=github.com;端口=443|Proxy:local-proxy"`
+fn prefilled_rule_form() -> Option<RuleForm> {
+    let raw = std::env::var("ROUTETILE_FORM_RULE").ok()?;
+    let parts: Vec<&str> = raw.split('|').collect();
+
+    let mut form = RuleForm::blank();
+    form.name = parts.first().unwrap_or(&"").to_string();
+
+    if let Some(conditions) = parts.get(1) {
+        form.rows = conditions
+            .split(';')
+            .filter(|chunk| !chunk.trim().is_empty())
+            .map(|chunk| {
+                let (kind, value) = chunk.split_once('=').unwrap_or((chunk, ""));
+                let kind = match kind.trim() {
+                    "精确域名" | "Domain" => MatchKind::Domain,
+                    "域名关键词" | "DomainKeyword" => MatchKind::DomainKeyword,
+                    "网段" | "IpCidr" => MatchKind::IpCidr,
+                    "端口" | "Port" => MatchKind::Port,
+                    "端口段" | "PortRange" => MatchKind::PortRange,
+                    _ => MatchKind::DomainSuffix,
+                };
+                MatchRow {
+                    kind,
+                    value: value.trim().to_string(),
+                }
+            })
+            .collect();
+    }
+
+    if let Some(action) = parts.get(2) {
+        let action = action.trim();
+        if action.eq_ignore_ascii_case("direct") {
+            form.action = ActionKind::Direct;
+        } else if action.eq_ignore_ascii_case("reject") {
+            form.action = ActionKind::Reject;
+        } else {
+            form.action = ActionKind::Proxy;
+            form.proxy_name = action.split_once(':').map(|(_, name)| name.trim().to_string());
+        }
+    }
+
+    Some(form)
+}
+
 /// 自测用：`ROUTETILE_FORM=proxy|rule` 时一进来就把对应表单打开，方便看排版。
 fn initial_form() -> Option<Tab> {
     match std::env::var("ROUTETILE_FORM").as_deref() {
@@ -2082,12 +2215,12 @@ fn candidate_paths() -> Vec<PathBuf> {
     paths
 }
 
-async fn load_config() -> Result<(Config, PathBuf), String> {
+async fn load_config() -> Result<(Config, PathBuf, bool), String> {
     let mut tried = Vec::new();
 
     for path in candidate_paths() {
         if !path.exists() {
-            tried.push(format!("{}（不存在）", path.display()));
+            tried.push(path.display().to_string());
             continue;
         }
 
@@ -2095,13 +2228,26 @@ async fn load_config() -> Result<(Config, PathBuf), String> {
             // 转成绝对路径：启动守护进程时 cwd 已不是界面进程的 cwd
             Ok(config) => {
                 let absolute = std::fs::canonicalize(&path).unwrap_or(path);
-                return Ok((config, absolute));
+                return Ok((config, absolute, false));
             }
-            Err(e) => tried.push(format!("{}（{}）", path.display(), e)),
+            Err(e) => {
+                // 文件存在但读不懂：不能用「自动新建」把它悄悄覆盖掉
+                return Err(format!("{} 读不懂（{}）。它可能是手改出错，修一下再打开", path.display(), e));
+            }
         }
     }
 
-    Err(format!("找不到可用的配置文件，试过：{}", tried.join("；")))
+    let _ = tried;
+    // 一个都没找到：自己建一份空配置，别让用户先去敲命令
+    let path = default_config_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}: {}", dir.display(), e))?;
+    }
+    write_config_sync(&path, &Config::default().to_document())?;
+
+    let config = Config::from_file(&path).map_err(|e| format!("新建的配置读不回来: {}", e))?;
+    let absolute = std::fs::canonicalize(&path).unwrap_or(path);
+    Ok((config, absolute, true))
 }
 
 /// 守护进程可执行文件的位置：优先找界面旁边的同目录文件。

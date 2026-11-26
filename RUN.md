@@ -2,7 +2,12 @@
 
 ## 快速启动
 
-### 1. 生成配置文件
+### 1. 配置文件（第一次打开界面会自动建，不用管）
+
+界面首次启动时如果找不到配置，会自动建一份空配置到
+`~/.config/routetile/config.toml`，然后引导你去「代理」页加代理服务器。
+命令行方式仍然可用：
+
 ```bash
 ./target/release/routetile-cli gen-config
 ```
@@ -79,6 +84,13 @@ ROUTETILE_SCALE=1.25 ./target/release/routetile-gui
 # 自测用：自动点一次「启动服务」/「停止服务」，便于无人值守验证链路
 ROUTETILE_AUTOSTART_MS=2000 ./target/release/routetile-gui
 ROUTETILE_AUTOSTOP_MS=8000 ./target/release/routetile-gui
+
+# 自测用：预填表单并自动点「保存并生效」，验证「填表 → 写盘 → 热重载」整条链路
+ROUTETILE_FORM_PROXY="local-proxy|127.0.0.1:7897|Http" \
+ROUTETILE_AUTOSUBMIT_MS=2500 ./target/release/routetile-gui
+
+ROUTETILE_FORM_RULE="GitHub 走代理|域名后缀=github.com;端口=443|Proxy:local-proxy" \
+ROUTETILE_AUTOSUBMIT_MS=2500 ./target/release/routetile-gui
 ```
 
 界面用 12px 点阵字体，所以字号只有 12 的整数倍才锐利；

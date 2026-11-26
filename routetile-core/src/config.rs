@@ -23,6 +23,18 @@ pub struct Config {
     pub log_level: String,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            proxies: Vec::new(),
+            rules: Vec::new(),
+            default_action: ProxyAction::Direct,
+            socket_path: default_socket_path(),
+            log_level: default_log_level(),
+        }
+    }
+}
+
 fn default_socket_path() -> String {
     "/var/run/routetile.sock".to_string()
 }
@@ -316,6 +328,17 @@ mod tests {
         assert!(config.validate().is_ok());
         assert!(!config.proxies.is_empty());
         assert!(!config.rules.is_empty());
+    }
+
+    #[test]
+    fn test_empty_config_round_trip() {
+        // 首次运行自动建出来的就是这种空配置，必须能读回来
+        let document = Config::default().to_document();
+        let parsed: Config = toml::from_str(&document).expect("空配置回读失败");
+        assert!(parsed.proxies.is_empty());
+        assert!(parsed.rules.is_empty());
+        assert_eq!(parsed.default_action, ProxyAction::Direct);
+        assert!(parsed.validate().is_ok());
     }
 
     #[test]
