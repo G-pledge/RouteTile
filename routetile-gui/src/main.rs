@@ -2358,7 +2358,8 @@ fn failure_reason_in_log(path: &Path, since: std::time::SystemTime) -> Option<St
     let mut parts = Vec::new();
     for line in lines[start..].iter().filter(|line| !line.is_empty()) {
         parts.push((*line).to_string());
-        if parts.len() >= 3 {
+        // Error 一行 + Caused by + 两三层原因，够看清问题了
+        if parts.len() >= 5 {
             break;
         }
     }

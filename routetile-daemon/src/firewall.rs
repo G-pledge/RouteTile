@@ -13,7 +13,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::proxy_handler::SELF_MARK;
 
@@ -37,8 +37,12 @@ impl RedirectGuard {
         // 先把上一次可能残留的表删掉，保证可重复执行
         let _ = run_nft("delete table inet routetile");
 
-        apply_script(&script)
-            .with_context(|| format!("安装 nftables 规则失败，脚本内容:\n{}", script))?;
+        debug!("生成的 nft 脚本:\n{}", script);
+
+        apply_script(&script).with_context(|| {
+            // 脚本不写进错误里：太长，日志和界面都读不下去；排查时看 debug 日志
+            "安装 nftables 规则失败（脚本已写入 debug 日志）".to_string()
+        })?;
 
         info!(
             "已安装重定向规则：cgroup {} -> 127.0.0.1:{}",
@@ -98,9 +102,12 @@ fn build_script(cgroup: &Path, relay_port: u16, bypass: &[SocketAddr]) -> Result
             )),
         }
     }
-    // 5. 目标 cgroup 的 TCP 全部引到中继
+    // 5. 目标 cgroup 的 TCP 全部引到中继。
+    //    `redirect to :端口` 必须紧跟在传输协议匹配之后，否则 nft 会报
+    //    "transport protocol mapping is only valid after transport protocol match"。
+    //    我们只接管 TCP，所以这里固定匹配 tcp。
     s.push_str(&format!(
-        "    {}redirect to :{}\n",
+        "    meta l4proto tcp {}redirect to :{}\n",
         match_expr, relay_port
     ));
 
@@ -177,6 +184,49 @@ fn run_nft(args: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用「用户+网络命名空间」里的 nft 做真实语法检查，不需要 root。
+    ///
+    /// 这条测试能抓住「redirect 前面缺协议匹配」这类只在真机上才暴露的错。
+    #[test]
+    fn nft_脚本语法正确() {
+        let script = build_script(
+            Path::new("/sys/fs/cgroup/routetile"),
+            12345,
+            &["127.0.0.1:7897".parse().unwrap()],
+        )
+        .expect("生成脚本失败");
+
+        let mut child = match Command::new("unshare")
+            .args(["-rn", "nft", "-c", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            // 环境不支持用户命名空间就跳过，别让测试假失败
+            Err(_) => return,
+        };
+
+        child
+            .stdin
+            .as_mut()
+            .expect("拿不到 stdin")
+            .write_all(script.as_bytes())
+            .expect("写入脚本失败");
+
+        let output = child.wait_with_output().expect("等待 nft 失败");
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // unshare 本身没有权限时也不算脚本错
+            if stderr.contains("unshare:") {
+                return;
+            }
+            panic!("nft 语法检查失败:\n{}
+脚本:\n{}", stderr.trim(), script);
+        }
+    }
 
     #[test]
     fn cgroup_路径换算层级() {
