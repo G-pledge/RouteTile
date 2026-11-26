@@ -5,7 +5,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 /// 守护进程状态快照。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Status {
     pub running: bool,
     /// 内核钩子观测到的连接数
@@ -14,6 +14,8 @@ pub struct Status {
     pub proxied: u64,
     pub direct: u64,
     pub rejected: u64,
+    /// 守护进程正在接管的 cgroup 路径
+    pub cgroup: String,
 }
 
 /// IPC 消息类型（必须与 routetile-daemon 的 ipc_server 保持一致）
@@ -30,6 +32,7 @@ pub enum IpcMessage {
         proxied: u64,
         direct: u64,
         rejected: u64,
+        cgroup: String,
     },
     /// 查询最近连接记录
     ConnectionsRequest,
@@ -84,6 +87,7 @@ impl IpcClient {
                 proxied,
                 direct,
                 rejected,
+                cgroup,
             } => Ok(Status {
                 running,
                 observed,
@@ -91,6 +95,7 @@ impl IpcClient {
                 proxied,
                 direct,
                 rejected,
+                cgroup,
             }),
             IpcMessage::Response { message, .. } => anyhow::bail!("{}", message),
             _ => anyhow::bail!("意外的响应类型"),

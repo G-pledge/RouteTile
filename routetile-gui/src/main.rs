@@ -93,6 +93,11 @@ enum Message {
 
     // 写盘结果
     SaveDone(Result<String, String>),
+
+    // 把程序放进路由组
+    PidInputChanged(String),
+    AddToCgroup,
+    AddToCgroupDone(Result<String, String>),
 }
 
 /// 代理类型（表单里用，点一下切换）。
@@ -465,6 +470,10 @@ struct App {
     proxy_form: Option<ProxyForm>,
     /// 正在编辑的规则表单
     rule_form: Option<RuleForm>,
+    /// 路由组里当前的进程号（每秒刷新）
+    cgroup_procs: Vec<u32>,
+    /// 「把程序放进路由组」输入框内容
+    pid_input: String,
     connections: Vec<ConnectionRecord>,
     ipc: IpcClient,
     socket_path: String,
@@ -499,6 +508,8 @@ impl Application for App {
                 }),
                 rule_form: prefilled_rule_form()
                     .or_else(|| (initial_form() == Some(Tab::Rules)).then(RuleForm::blank)),
+                cgroup_procs: Vec::new(),
+                pid_input: String::new(),
                 connections: Vec::new(),
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
@@ -929,6 +940,37 @@ impl Application for App {
                     ));
                 }
             },
+            Message::PidInputChanged(value) => {
+                self.pid_input = value;
+            }
+            Message::AddToCgroup => {
+                let input = self.pid_input.trim().to_string();
+                if input.is_empty() {
+                    self.notice = Some((
+                        "先填一个进程号，或者进程名（比如 chrome）".to_string(),
+                        TextKind::Gold,
+                    ));
+                    return Command::none();
+                }
+
+                let cgroup = self.cgroup_path();
+                return Command::perform(
+                    add_processes_to_cgroup(cgroup, input),
+                    Message::AddToCgroupDone,
+                );
+            }
+            Message::AddToCgroupDone(result) => match result {
+                Ok(message) => {
+                    self.log("CGRP", &message);
+                    self.notice = Some((message, TextKind::Green));
+                    self.cgroup_procs = read_cgroup_pids(&self.cgroup_path());
+                    self.pid_input.clear();
+                }
+                Err(e) => {
+                    self.log("CGRP", &format!("放进路由组失败：{}", e));
+                    self.notice = Some((format!("放进路由组失败：{}", e), TextKind::Red));
+                }
+            },
             Message::CopyText(what) => {
                 self.log("UI", &format!("已复制：{}", what));
                 return clipboard::write(what);
@@ -1021,6 +1063,12 @@ impl Application for App {
                 );
             }
             Message::Tick => {
+                if self.status.running {
+                    self.cgroup_procs = read_cgroup_pids(&self.cgroup_path());
+                } else {
+                    self.cgroup_procs.clear();
+                }
+
                 // 自测用：ROUTETILE_AUTOSUBMIT_MS=2000 时自动点一次表单上的「保存并生效」
                 if let Ok(ms) = std::env::var("ROUTETILE_AUTOSUBMIT_MS") {
                     if let Ok(ms) = ms.parse::<u64>() {
@@ -1258,6 +1306,15 @@ impl Application for App {
 }
 
 impl App {
+    /// 守护进程正在接管的 cgroup 路径。
+    fn cgroup_path(&self) -> String {
+        if self.status.cgroup.is_empty() {
+            "/sys/fs/cgroup/routetile".to_string()
+        } else {
+            self.status.cgroup.clone()
+        }
+    }
+
     /// 「启动服务」能不能点。
     fn can_start(&self) -> bool {
         !self.status.running && self.config.is_some() && self.start_pending.is_none()
@@ -1380,6 +1437,54 @@ impl App {
                 ));
             }
         }
+
+        // 路由组：只有组里的进程会被接管，别的照旧直连
+        body = body.push(Space::with_height(Length::Fixed(p(8.0))));
+        let mut group = column![
+            text("把程序放进路由组（不在组里的进程一律不受影响）".to_string())
+                .size(p(DEV_TEXT))
+                .style(TextKind::Muted),
+            Space::with_height(Length::Fixed(p(6.0))),
+            row![
+                text_input("进程号，或者进程名（如 chrome）", &self.pid_input)
+                    .size(p(DEV_TEXT))
+                    .padding(p(DEV_TEXT) * 0.35)
+                    .width(Length::Fill)
+                    .on_input(Message::PidInputChanged),
+                Space::with_width(Length::Fixed(p(8.0))),
+                pixel_button(
+                    "放进去",
+                    ButtonKind::Primary,
+                    running.then_some(Message::AddToCgroup),
+                    p(DEV_TEXT)
+                ),
+            ]
+            .align_items(iced::Alignment::Center),
+            Space::with_height(Length::Fixed(p(6.0))),
+            text(format!(
+                "组里现在有 {} 个进程 · {}",
+                self.cgroup_procs.len(),
+                self.cgroup_path()
+            ))
+            .size(p(DEV_TEXT))
+            .style(TextKind::Muted),
+        ];
+
+        if running && self.cgroup_procs.is_empty() {
+            group = group.push(Space::with_height(Length::Fixed(p(4.0))));
+            group = group.push(
+                text("组里 0 个进程：现在任何流量都不会被代理，浏览器也要放进来".to_string())
+                    .size(p(DEV_TEXT))
+                    .style(TextKind::Red),
+            );
+        }
+
+        body = body.push(
+            container(group)
+                .style(PanelKind::Inset)
+                .padding(p(10.0))
+                .width(Length::Fill),
+        );
 
         if let Some(config) = &self.config {
             // 代理清单
@@ -2053,6 +2158,146 @@ fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAc
     }
 }
 
+/// 读路由组里的进程号。
+fn read_cgroup_pids(cgroup: &str) -> Vec<u32> {
+    let path = format!("{}/cgroup.procs", cgroup.trim_end_matches('/'));
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 把进程（按进程号或进程名）放进路由组。
+async fn add_processes_to_cgroup(cgroup: String, input: String) -> Result<String, String> {
+    // 把找到的进程连同它们的子进程一起搬：浏览器这种多进程程序，
+    // 真正建连接的是子进程（网络服务进程），只搬父进程等于没搬
+    let pids = with_descendants(resolve_pids(&input)?);
+    let procs_path = format!("{}/cgroup.procs", cgroup.trim_end_matches('/'));
+
+    let mut added = 0usize;
+    let mut failures = Vec::new();
+
+    for pid in &pids {
+        // 注意不能 truncate：cgroup.procs 是一个「写入即移交」的控制文件，
+        // 每次 write 移交一个进程，跟普通文件语义不同
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .open(&procs_path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, format!("{}\n", pid).as_bytes()))
+        {
+            Ok(()) => added += 1,
+            Err(e) => failures.push(format!("{}（{}）", pid, describe_io(&e))),
+        }
+    }
+
+    if added == 0 {
+        return Err(format!(
+            "一个都没放进去：{}",
+            failures.into_iter().take(3).collect::<Vec<_>>().join("、")
+        ));
+    }
+
+    let mut message = format!("已把 {} 个进程放进路由组（新连接才生效，记得刷新页面）", added);
+    if !failures.is_empty() {
+        message.push_str(&format!("；失败的：{}", failures.join("、")));
+    }
+    Ok(message)
+}
+
+/// 收集这些进程的所有子孙进程（父进程在 cgroup 里，已有子进程不会自己跟过去）。
+fn with_descendants(roots: Vec<u32>) -> Vec<u32> {
+    let tree = process_tree();
+
+    let mut all = Vec::new();
+    let mut queue = roots;
+
+    while let Some(pid) = queue.pop() {
+        if all.contains(&pid) {
+            continue;
+        }
+        all.push(pid);
+
+        for (child, parent) in &tree {
+            if *parent == pid && !all.contains(child) {
+                queue.push(*child);
+            }
+        }
+    }
+
+    all
+}
+
+/// 扫 /proc 得到 (子进程, 父进程) 对照表。
+fn process_tree() -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pairs;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+
+        let parent = status
+            .lines()
+            .find(|line| line.starts_with("PPid:"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|text| text.parse::<u32>().ok());
+
+        if let Some(parent) = parent {
+            pairs.push((pid, parent));
+        }
+    }
+
+    pairs
+}
+
+/// 输入是数字就当进程号，否则用 pgrep 按名字找。
+fn resolve_pids(input: &str) -> Result<Vec<u32>, String> {
+    let input = input.trim();
+
+    if let Ok(pid) = input.parse::<u32>() {
+        return Ok(vec![pid]);
+    }
+
+    let output = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg(input)
+        .output()
+        .map_err(|e| format!("调用 pgrep 失败: {}", e))?;
+
+    let me = std::process::id();
+    let pids: Vec<u32> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != me)
+        .collect();
+
+    if pids.is_empty() {
+        return Err(format!("没找到命令行里带「{}」的进程", input));
+    }
+
+    Ok(pids)
+}
+
+fn describe_io(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "权限不足，路由组还是 root 的".to_string(),
+        std::io::ErrorKind::NotFound => "进程不存在".to_string(),
+        _ => error.to_string(),
+    }
+}
+
 /// 写配置文件：先写临时文件再改名，避免写到一半留下半个文件。
 async fn write_config(path: PathBuf, text: String) -> Result<String, String> {
     write_config_sync(&path, &text)?;
@@ -2561,6 +2806,58 @@ mod tests {
 
         action = next_default_action(&action, &proxies);
         assert_eq!(action, ProxyAction::Direct);
+    }
+
+    #[test]
+    fn 进程号直接认_名字要能搜到() {
+        assert_eq!(resolve_pids("1234").unwrap(), vec![1234]);
+
+        // 名字里带上运行时的 pid，保证不会碰巧命中别的进程
+        let pattern = format!("routetile-nomatch-{}", std::process::id());
+        assert!(
+            resolve_pids(&pattern).is_err(),
+            "搜不到应该报错，而不是默默返回空"
+        );
+    }
+
+    #[test]
+    fn 子进程会跟着父进程一起搬() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("起不了 sleep");
+
+        let all = with_descendants(vec![std::process::id()]);
+        assert!(
+            all.contains(&child.id()),
+            "父进程在列表里时，子进程也应该在，实际: {:?}",
+            all
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn 能把进程写进路由组文件() {
+        let dir = std::env::temp_dir().join(format!("routetile-cgrp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "").unwrap();
+
+        let cgroup = dir.display().to_string();
+        let me = std::process::id();
+
+        let message = add_processes_to_cgroup(cgroup.clone(), me.to_string())
+            .await
+            .expect("写入应该成功");
+
+        // 具体几个进程随环境变化（子进程数量不定），只确认格式和结果
+        assert!(message.starts_with("已把 "), "实际: {message}");
+        assert!(message.contains("个进程放进路由组"), "实际: {message}");
+        // 普通临时文件没有 cgroup.procs 的「写入追加」语义，这里只确认写成功了
+        assert!(!read_cgroup_pids(&cgroup).is_empty(), "一个都没写进去");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

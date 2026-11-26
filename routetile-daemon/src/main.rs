@@ -10,9 +10,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use routetile_core::{Config, RuleEngine};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 #[derive(Parser)]
 #[command(name = "routetile-daemon")]
@@ -68,9 +68,16 @@ async fn main() -> Result<()> {
         info!("已创建 cgroup: {:?}", args.cgroup);
     }
     info!(
-        "把要代理的程序放进路由组： echo $$ | sudo tee {}/cgroup.procs",
+        "把要代理的程序放进路由组： echo <进程号> | sudo tee {}/cgroup.procs",
         args.cgroup.display()
     );
+
+    // 把子组交给「真正的那个人」，这样之后把程序放进来就不用再提权
+    match give_cgroup_to_caller(&args.cgroup) {
+        Ok(Some(owner)) => info!("路由组已交给 {}，普通权限也能往里面加进程", owner),
+        Ok(None) => debug!("没找到发起者用户，路由组保持 root 所有"),
+        Err(e) => warn!("调整路由组所有者失败: {:#}", e),
+    }
 
     // 加载并附加 BPF 程序
     let bpf = bpf_manager::BpfManager::new(&args.cgroup, config.clone())
@@ -121,6 +128,7 @@ async fn main() -> Result<()> {
         Arc::clone(&recent),
         &args.config,
         Arc::clone(&shutdown),
+        &args.cgroup,
     )
     .context("创建 IPC 服务器失败")?;
 
@@ -155,6 +163,44 @@ async fn main() -> Result<()> {
     info!("已退出，防火墙规则和 IPC socket 均已清理");
 
     Ok(())
+}
+
+/// 把路由组（含里面的控制文件）交给发起这次启动的用户。
+///
+/// 经 pkexec 启动时身份在 `PKEXEC_UID`，经 sudo 启动时在 `SUDO_UID`。
+/// 交接之后，普通用户自己就能把进程写进 cgroup.procs，不必再 sudo。
+fn give_cgroup_to_caller(cgroup: &Path) -> Result<Option<String>> {
+    use nix::unistd::{Uid, User};
+
+    let raw = std::env::var("PKEXEC_UID")
+        .or_else(|_| std::env::var("SUDO_UID"))
+        .ok();
+
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(uid) = raw.parse::<u32>() else {
+        return Ok(None);
+    };
+
+    let user = User::from_uid(Uid::from_raw(uid))
+        .context("查询用户失败")?
+        .context("PKEXEC_UID / SUDO_UID 对应的用户不存在")?;
+
+    // 目录和里面的控制文件都要交，否则普通用户还是写不进去
+    std::os::unix::fs::chown(cgroup, Some(uid), Some(user.gid.as_raw()))
+        .with_context(|| format!("chown {} 失败", cgroup.display()))?;
+
+    if let Ok(entries) = std::fs::read_dir(cgroup) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Err(e) = std::os::unix::fs::chown(&path, Some(uid), Some(user.gid.as_raw())) {
+                debug!("chown {} 失败: {}", path.display(), e);
+            }
+        }
+    }
+
+    Ok(Some(user.name))
 }
 
 fn init_logging(level: &str) -> Result<()> {

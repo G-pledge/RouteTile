@@ -24,6 +24,8 @@ pub enum IpcMessage {
         proxied: u64,
         direct: u64,
         rejected: u64,
+        /// 正在接管的 cgroup 路径（界面要显示、要往里加进程）
+        cgroup: String,
     },
     /// 查询最近的连接记录
     ConnectionsRequest,
@@ -47,6 +49,7 @@ pub struct IpcServer {
     stats: SharedStats,
     recent: Arc<Recent>,
     config_path: PathBuf,
+    cgroup: PathBuf,
 }
 
 impl IpcServer {
@@ -57,6 +60,7 @@ impl IpcServer {
         recent: Arc<Recent>,
         config_path: impl Into<PathBuf>,
         shutdown: Arc<Notify>,
+        cgroup: impl Into<PathBuf>,
     ) -> Result<Self> {
         let path = Path::new(socket_path);
         if let Some(parent) = path.parent() {
@@ -84,6 +88,7 @@ impl IpcServer {
             stats,
             recent,
             config_path: config_path.into(),
+            cgroup: cgroup.into(),
         })
     }
 
@@ -157,6 +162,7 @@ impl IpcServer {
                     proxied: snapshot.proxied,
                     direct: snapshot.direct,
                     rejected: snapshot.rejected,
+                    cgroup: self.cgroup.display().to_string(),
                 }
             }
             IpcMessage::ConnectionsRequest => IpcMessage::ConnectionsResponse {
