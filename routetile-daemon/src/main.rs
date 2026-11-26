@@ -1,11 +1,13 @@
 mod bpf_manager;
 mod ipc_server;
 mod proxy_handler;
+mod stats;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use routetile_core::Config;
+use routetile_core::{Config, RuleEngine};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use tracing::{error, info};
 
 #[derive(Parser)]
@@ -47,13 +49,23 @@ async fn main() -> Result<()> {
         .context("初始化 BPF 管理器失败")?;
     info!("BPF 程序已加载并附加到 cgroup");
 
+    // 规则引擎与统计：BPF 事件循环和 IPC 服务器共享同一份
+    let socket_path = config.socket_path.clone();
+    let engine = Arc::new(RwLock::new(RuleEngine::new(config)));
+    let stats = stats::Stats::shared();
+
     // 启动 IPC 服务器
-    let ipc_server = ipc_server::IpcServer::new(&config.socket_path)
-        .context("创建 IPC 服务器失败")?;
-    
+    let ipc_server = ipc_server::IpcServer::new(
+        &socket_path,
+        Arc::clone(&engine),
+        Arc::clone(&stats),
+        &args.config,
+    )
+    .context("创建 IPC 服务器失败")?;
+
     // 启动事件处理循环
     tokio::select! {
-        result = bpf.run_event_loop(config.clone()) => {
+        result = bpf.run_event_loop(Arc::clone(&engine), Arc::clone(&stats)) => {
             error!("BPF 事件循环退出: {:?}", result);
         }
         result = ipc_server.run() => {

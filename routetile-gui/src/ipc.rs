@@ -4,7 +4,17 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-/// IPC 消息类型
+/// 守护进程状态快照。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Status {
+    pub running: bool,
+    pub processed: u64,
+    pub proxied: u64,
+    pub direct: u64,
+    pub rejected: u64,
+}
+
+/// IPC 消息类型（必须与 routetile-daemon 的 ipc_server 保持一致）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcMessage {
@@ -13,8 +23,10 @@ pub enum IpcMessage {
     /// 状态响应
     StatusResponse {
         running: bool,
-        connections: usize,
-        processed: usize,
+        processed: u64,
+        proxied: u64,
+        direct: u64,
+        rejected: u64,
     },
     /// 连接事件通知
     ConnectionEvent { conn: ConnectionInfo },
@@ -40,12 +52,10 @@ impl IpcClient {
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
 
-        // 发送消息
         let json = serde_json::to_string(message)?;
         writer.write_all(json.as_bytes()).await?;
         writer.write_all(b"\n").await?;
 
-        // 接收响应
         let mut response_line = String::new();
         reader.read_line(&mut response_line).await?;
 
@@ -53,26 +63,41 @@ impl IpcClient {
         Ok(response)
     }
 
-    /// 查询 daemon 状态
-    pub async fn get_status(&self) -> Result<(bool, usize, usize)> {
+    /// 查询守护进程状态
+    pub async fn get_status(&self) -> Result<Status> {
         let response = self.send_message(&IpcMessage::StatusRequest).await?;
 
         match response {
             IpcMessage::StatusResponse {
                 running,
-                connections,
                 processed,
-            } => Ok((running, connections, processed)),
+                proxied,
+                direct,
+                rejected,
+            } => Ok(Status {
+                running,
+                processed,
+                proxied,
+                direct,
+                rejected,
+            }),
+            IpcMessage::Response { message, .. } => anyhow::bail!("{}", message),
             _ => anyhow::bail!("意外的响应类型"),
         }
     }
 
-    /// 重新加载配置
-    pub async fn reload_config(&self) -> Result<bool> {
+    /// 重新加载配置，成功时返回守护进程的说明文字
+    pub async fn reload_config(&self) -> Result<String> {
         let response = self.send_message(&IpcMessage::ReloadConfig).await?;
 
         match response {
-            IpcMessage::Response { success, .. } => Ok(success),
+            IpcMessage::Response { success, message } => {
+                if success {
+                    Ok(message)
+                } else {
+                    anyhow::bail!("{}", message)
+                }
+            }
             _ => anyhow::bail!("意外的响应类型"),
         }
     }

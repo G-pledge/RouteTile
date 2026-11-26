@@ -41,7 +41,7 @@ name = "GitHub 走代理"
 matches = [
     { DomainSuffix = "github.com" },
 ]
-action = { Proxy = { name = "local-proxy" } }
+action = { Proxy = "local-proxy" }
 
 [[rules]]
 name = "Google 走代理"
@@ -49,7 +49,7 @@ matches = [
     { DomainSuffix = "google.com" },
     { DomainSuffix = "googleapis.com" },
 ]
-action = { Proxy = { name = "local-proxy" } }
+action = { Proxy = "local-proxy" }
 
 [[rules]]
 name = "拒绝广告"

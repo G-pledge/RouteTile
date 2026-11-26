@@ -1,10 +1,12 @@
+use crate::stats::SharedStats;
 use anyhow::Result;
-use routetile_core::ConnectionInfo;
+use routetile_core::{Config, ConnectionInfo, RuleEngine};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// IPC 消息类型
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,7 +15,13 @@ pub enum IpcMessage {
     /// 查询守护进程状态
     StatusRequest,
     /// 状态响应
-    StatusResponse { running: bool, connections: usize },
+    StatusResponse {
+        running: bool,
+        processed: u64,
+        proxied: u64,
+        direct: u64,
+        rejected: u64,
+    },
     /// 连接事件通知
     ConnectionEvent { conn: ConnectionInfo },
     /// 重新加载配置
@@ -24,17 +32,29 @@ pub enum IpcMessage {
 
 pub struct IpcServer {
     listener: UnixListener,
+    engine: Arc<RwLock<RuleEngine>>,
+    stats: SharedStats,
+    config_path: PathBuf,
 }
 
 impl IpcServer {
-    pub fn new(socket_path: &str) -> Result<Self> {
+    pub fn new(
+        socket_path: &str,
+        engine: Arc<RwLock<RuleEngine>>,
+        stats: SharedStats,
+        config_path: impl Into<PathBuf>,
+    ) -> Result<Self> {
         let path = Path::new(socket_path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         if path.exists() {
             std::fs::remove_file(path)?;
         }
 
         let listener = UnixListener::bind(socket_path)?;
 
+        // 图形界面以普通用户身份运行，必须能连上这个 socket
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -43,22 +63,30 @@ impl IpcServer {
 
         info!("IPC 服务器监听: {}", socket_path);
 
-        Ok(Self { listener })
+        Ok(Self {
+            listener,
+            engine,
+            stats,
+            config_path: config_path.into(),
+        })
     }
 
     pub async fn run(self) -> Result<()> {
+        let server = Arc::new(self);
+
         loop {
-            let (stream, _addr) = self.listener.accept().await?;
+            let (stream, _addr) = server.listener.accept().await?;
+            let server = Arc::clone(&server);
 
             tokio::spawn(async move {
-                if let Err(e) = Self::handle_client(stream).await {
+                if let Err(e) = server.handle_client(stream).await {
                     tracing::error!("处理客户端请求失败: {:?}", e);
                 }
             });
         }
     }
 
-    async fn handle_client(stream: UnixStream) -> Result<()> {
+    async fn handle_client(&self, stream: UnixStream) -> Result<()> {
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
         let mut line = String::new();
@@ -72,9 +100,20 @@ impl IpcServer {
 
             debug!("收到 IPC 消息: {}", line.trim());
 
-            let message: IpcMessage = serde_json::from_str(line.trim())?;
-            let response = Self::process_message(message).await;
+            let message: IpcMessage = match serde_json::from_str(line.trim()) {
+                Ok(message) => message,
+                Err(e) => {
+                    warn!("无法解析 IPC 消息: {:?}", e);
+                    let reply = IpcMessage::Response {
+                        success: false,
+                        message: format!("消息格式错误: {}", e),
+                    };
+                    writer.write_all((serde_json::to_string(&reply)? + "\n").as_bytes()).await?;
+                    continue;
+                }
+            };
 
+            let response = self.process_message(message);
             let response_json = serde_json::to_string(&response)? + "\n";
             writer.write_all(response_json.as_bytes()).await?;
         }
@@ -82,26 +121,50 @@ impl IpcServer {
         Ok(())
     }
 
-    async fn process_message(msg: IpcMessage) -> IpcMessage {
+    fn process_message(&self, msg: IpcMessage) -> IpcMessage {
         match msg {
             IpcMessage::StatusRequest => {
-                // TODO: 从实际状态获取
+                let snapshot = self.stats.snapshot();
                 IpcMessage::StatusResponse {
                     running: true,
-                    connections: 0,
+                    processed: snapshot.processed,
+                    proxied: snapshot.proxied,
+                    direct: snapshot.direct,
+                    rejected: snapshot.rejected,
                 }
             }
-            IpcMessage::ReloadConfig => {
-                // TODO: 实现配置热重载
-                IpcMessage::Response {
+            IpcMessage::ReloadConfig => match self.reload() {
+                Ok(counts) => IpcMessage::Response {
                     success: true,
-                    message: "配置重载功能待实现".to_string(),
-                }
-            }
+                    message: format!(
+                        "已重新加载 {} 个代理 / {} 条规则",
+                        counts.0, counts.1
+                    ),
+                },
+                Err(e) => IpcMessage::Response {
+                    success: false,
+                    message: format!("重新加载失败: {}", e),
+                },
+            },
             _ => IpcMessage::Response {
                 success: false,
                 message: "未知消息类型".to_string(),
             },
         }
+    }
+
+    /// 重新读取配置文件并替换规则引擎。
+    fn reload(&self) -> Result<(usize, usize)> {
+        let config = Config::from_file(&self.config_path)?;
+        let counts = (config.proxies.len(), config.rules.len());
+
+        let mut engine = self
+            .engine
+            .write()
+            .map_err(|_| anyhow::anyhow!("规则引擎锁已损坏"))?;
+        *engine = RuleEngine::new(config);
+
+        info!("配置已重新加载: {} 个代理 / {} 条规则", counts.0, counts.1);
+        Ok(counts)
     }
 }

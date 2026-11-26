@@ -27,13 +27,23 @@ routetile-daemon (root)  ←→  routetile-cli (user)
 
 ## 开发状态
 
-🚧 项目初始化中
+- [x] 核心库（规则引擎、配置解析）
+- [x] eBPF 拦截程序
+- [x] 守护进程（IPC、统计、配置热重载）
+- [x] 命令行工具
+- [x] GUI（8-bit 像素风格）
+- [ ] 真正的流量转发（规则判定已通，转发待接线）
+- [ ] IPv6 / UDP 拦截
 
-- [ ] 核心库（规则引擎、配置解析）
-- [ ] eBPF 拦截程序
-- [ ] 守护进程（代理转发、IPC）
-- [ ] 命令行工具
-- [ ] GUI（像素风格）
+## GUI
+
+图形界面走 8-bit 复古游戏风格：点阵中文字体、直角方块边框、高对比配色。
+
+所有尺寸都按「设备像素」换算，屏幕缩放不是 1.0 也能保持锐利；
+缩放因子会自动从 KDE / GNOME 配置里读，也可以用 `ROUTETILE_SCALE=1.25` 手动指定。
+
+字体使用 [方舟像素字体（Ark Pixel Font）](https://github.com/TakWolf/ark-pixel-font)，授权见
+`routetile-gui/assets/fonts/OFL.txt`（SIL Open Font License 1.1）。
 
 ## License
 
