@@ -1,7 +1,8 @@
 use iced::{
-    widget::{button, column, container, row, text},
+    widget::{button, column, container, row, scrollable, text, text_input},
     Application, Command, Element, Length, Settings, Theme, Size,
 };
+use routetile_core::Config;
 
 pub fn main() -> iced::Result {
     RouteTileGui::run(Settings {
@@ -16,6 +17,9 @@ pub fn main() -> iced::Result {
 #[derive(Debug, Clone)]
 enum Message {
     TabSelected(Tab),
+    ConfigLoaded(Result<Config, String>),
+    StartDaemon,
+    StopDaemon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,10 @@ enum Tab {
 
 struct RouteTileGui {
     current_tab: Tab,
+    daemon_running: bool,
+    config: Option<Config>,
+    connections_count: usize,
+    processed_count: usize,
 }
 
 impl Application for RouteTileGui {
@@ -40,13 +48,17 @@ impl Application for RouteTileGui {
         (
             Self {
                 current_tab: Tab::Dashboard,
+                daemon_running: false,
+                config: None,
+                connections_count: 0,
+                processed_count: 0,
             },
-            Command::none(),
+            Command::perform(load_config(), Message::ConfigLoaded),
         )
     }
 
     fn title(&self) -> String {
-        String::from("RouteTile")
+        String::from("RouteTile - 进程级网络代理")
     }
 
     fn update(&mut self, message: Message) -> Command<Message> {
@@ -54,24 +66,38 @@ impl Application for RouteTileGui {
             Message::TabSelected(tab) => {
                 self.current_tab = tab;
             }
+            Message::ConfigLoaded(result) => {
+                match result {
+                    Ok(config) => self.config = Some(config),
+                    Err(_) => {}
+                }
+            }
+            Message::StartDaemon => {
+                // TODO: 启动 daemon
+                self.daemon_running = true;
+            }
+            Message::StopDaemon => {
+                // TODO: 停止 daemon
+                self.daemon_running = false;
+            }
         }
         Command::none()
     }
 
-    fn view(&self) -> Element<Message> {
+    fn view(&self) -> Element<'_, Message> {
         let tab_bar = row![
             tab_button("仪表盘", Tab::Dashboard, self.current_tab),
-            tab_button("规则", Tab::Rules, self.current_tab),
-            tab_button("连接", Tab::Connections, self.current_tab),
+            tab_button("规则管理", Tab::Rules, self.current_tab),
+            tab_button("实时连接", Tab::Connections, self.current_tab),
             tab_button("日志", Tab::Logs, self.current_tab),
         ]
         .spacing(10);
 
         let content = match self.current_tab {
-            Tab::Dashboard => dashboard_view(),
-            Tab::Rules => rules_view(),
-            Tab::Connections => connections_view(),
-            Tab::Logs => logs_view(),
+            Tab::Dashboard => self.dashboard_view(),
+            Tab::Rules => self.rules_view(),
+            Tab::Connections => self.connections_view(),
+            Tab::Logs => self.logs_view(),
         };
 
         let layout = column![tab_bar, content]
@@ -85,7 +111,97 @@ impl Application for RouteTileGui {
     }
 
     fn theme(&self) -> Theme {
-        Theme::Dark
+        Theme::CatppuccinMocha
+    }
+}
+
+impl RouteTileGui {
+    fn dashboard_view(&self) -> Element<Message> {
+        let status_text = if self.daemon_running {
+            "运行中"
+        } else {
+            "已停止"
+        };
+
+        let control_button = if self.daemon_running {
+            button(text("停止服务").size(16))
+                .on_press(Message::StopDaemon)
+                .padding(10)
+        } else {
+            button(text("启动服务").size(16))
+                .on_press(Message::StartDaemon)
+                .padding(10)
+        };
+
+        let proxy_count = self.config.as_ref().map(|c| c.proxies.len()).unwrap_or(0);
+        let rule_count = self.config.as_ref().map(|c| c.rules.len()).unwrap_or(0);
+
+        column![
+            text("RouteTile 守护进程").size(32),
+            text(format!("状态：{}", status_text)).size(20),
+            control_button,
+            text("").size(10),
+            text(format!("配置代理数：{}", proxy_count)).size(16),
+            text(format!("配置规则数：{}", rule_count)).size(16),
+            text(format!("活跃连接：{}", self.connections_count)).size(16),
+            text(format!("已处理：{} 个连接", self.processed_count)).size(16),
+        ]
+        .spacing(15)
+        .into()
+    }
+
+    fn rules_view(&self) -> Element<Message> {
+        let rules_list = if let Some(config) = &self.config {
+            let mut col = column![].spacing(10);
+            
+            for (idx, rule) in config.rules.iter().enumerate() {
+                let rule_name = rule.name.clone().unwrap_or_else(|| format!("规则 {}", idx + 1));
+                let matches_count = rule.matches.len();
+                
+                col = col.push(
+                    container(
+                        column![
+                            text(&rule_name).size(18),
+                            text(format!("匹配条件：{} 个", matches_count)).size(14),
+                        ]
+                        .spacing(5)
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                );
+            }
+            
+            scrollable(col)
+        } else {
+            scrollable(text("未加载配置文件").size(16))
+        };
+
+        column![
+            text("规则管理").size(24),
+            text("当前配置的转发规则").size(16),
+            rules_list,
+        ]
+        .spacing(15)
+        .into()
+    }
+
+    fn connections_view(&self) -> Element<Message> {
+        column![
+            text("实时连接").size(24),
+            text(format!("当前活跃：{} 个连接", self.connections_count)).size(16),
+            text("连接列表将在 daemon 运行后显示").size(14),
+        ]
+        .spacing(15)
+        .into()
+    }
+
+    fn logs_view(&self) -> Element<Message> {
+        column![
+            text("系统日志").size(24),
+            text("日志流将在这里实时显示").size(14),
+        ]
+        .spacing(15)
+        .into()
     }
 }
 
@@ -97,40 +213,8 @@ fn tab_button<'a>(label: &'a str, tab: Tab, current: Tab) -> Element<'a, Message
     btn.into()
 }
 
-fn dashboard_view<'a>() -> Element<'a, Message> {
-    column![
-        text("RouteTile 守护进程").size(24),
-        text("状态：运行中").size(16),
-        text("活跃连接：0").size(16),
-        text("已处理：0 个连接").size(16),
-    ]
-    .spacing(10)
-    .into()
-}
-
-fn rules_view<'a>() -> Element<'a, Message> {
-    column![
-        text("规则管理").size(24),
-        text("规则列表将在这里显示").size(16),
-    ]
-    .spacing(10)
-    .into()
-}
-
-fn connections_view<'a>() -> Element<'a, Message> {
-    column![
-        text("实时连接").size(24),
-        text("连接列表将在这里显示").size(16),
-    ]
-    .spacing(10)
-    .into()
-}
-
-fn logs_view<'a>() -> Element<'a, Message> {
-    column![
-        text("日志").size(24),
-        text("日志将在这里显示").size(16),
-    ]
-    .spacing(10)
-    .into()
+async fn load_config() -> Result<Config, String> {
+    Config::from_file("config.toml")
+        .or_else(|_| Config::from_file("/etc/routetile/config.toml"))
+        .map_err(|e| e.to_string())
 }
