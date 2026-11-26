@@ -9,6 +9,7 @@ mod stats;
 use anyhow::{Context, Result};
 use clap::Parser;
 use routetile_core::{Config, RuleEngine};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tracing::{error, info};
@@ -158,6 +159,8 @@ async fn main() -> Result<()> {
 
 fn init_logging(level: &str) -> Result<()> {
     tracing_subscriber::fmt()
+        // 输出到文件时不要塞终端颜色码，否则日志没法读也没法解析
+        .with_ansi(std::io::stderr().is_terminal())
         .with_max_level(match level {
             "trace" => tracing::Level::TRACE,
             "debug" => tracing::Level::DEBUG,

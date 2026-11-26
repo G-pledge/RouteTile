@@ -2,7 +2,6 @@
 #![no_main]
 
 use aya_ebpf::{
-    bindings::BPF_F_NO_PREALLOC,
     helpers::bpf_get_current_pid_tgid,
     macros::{cgroup_sock_addr, map},
     programs::SockAddrContext,
@@ -18,10 +17,14 @@ pub struct ConnEvent {
     pub protocol: u8,   // IPPROTO_TCP = 6, IPPROTO_UDP = 17
 }
 
-// 存储拦截到的连接事件（环形缓冲区）
+// 存储拦截到的连接事件（perf 事件数组）
+//
+// 注意：PerfEventArray 的标志位只能是 0。
+// BPF_F_NO_PREALLOC 只对哈希表有意义，传给 perf 事件数组会被内核以
+// EINVAL 拒掉（表现为「failed to create map EVENTS ... Invalid argument」）。
 #[map]
-static EVENTS: aya_ebpf::maps::PerfEventArray<ConnEvent> = 
-    aya_ebpf::maps::PerfEventArray::new(BPF_F_NO_PREALLOC);
+static EVENTS: aya_ebpf::maps::PerfEventArray<ConnEvent> =
+    aya_ebpf::maps::PerfEventArray::new(0);
 
 /// Hook connect() 系统调用
 /// 在进程调用 connect() 时触发，可以获取目标地址和端口

@@ -447,6 +447,8 @@ struct App {
     config_path: Option<PathBuf>,
     /// 点了「启动服务」后开始计时，超时还没上线就提示手动命令
     start_pending: Option<std::time::Instant>,
+    /// 点「启动服务」的那个时刻（墙上时间），用来判断日志是不是这次写的
+    start_wall: Option<std::time::SystemTime>,
     /// 「停止服务」请求已发出，等守护进程消失
     stop_pending: bool,
     /// 守护进程已答应退出，等它真的消失后给一句绿色确认
@@ -485,6 +487,7 @@ impl Application for App {
                 config: None,
                 config_path: None,
                 start_pending: None,
+                start_wall: None,
                 stop_pending: false,
                 stop_requested: false,
                 started_at: std::time::Instant::now(),
@@ -573,6 +576,7 @@ impl Application for App {
 
                 let manual = manual_daemon_command(&config_path);
                 self.start_pending = Some(std::time::Instant::now());
+                self.start_wall = Some(std::time::SystemTime::now());
 
                 return Command::perform(
                     start_daemon(config_path),
@@ -975,8 +979,27 @@ impl Application for App {
                             ));
                         }
                         if let Some(started) = self.start_pending {
+                            // 启动失败时守护进程几秒内就自己退出，日志里留下 Error，
+                            // 先读它，别让用户对着「可能取消了密码框」瞎猜
+                            if started.elapsed().as_secs() >= 3 {
+                                if let Some(reason) = last_failure_since_auth(self.start_wall) {
+                                    self.start_pending = None;
+                                    self.start_wall = None;
+                                    self.log("WM", &format!("守护进程启动失败：{}", reason));
+                                    self.notice = Some((
+                                        format!(
+                                            "启动失败：{}。完整日志：{}",
+                                            reason,
+                                            daemon_log_path().display()
+                                        ),
+                                        TextKind::Red,
+                                    ));
+                                }
+                            }
+
                             if started.elapsed().as_secs() >= 10 {
                                 self.start_pending = None;
+                                self.start_wall = None;
                                 self.log("WM", "等了 10 秒仍未上线，可能授权被取消");
                                 self.notice = Some((
                                     format!(
@@ -2312,6 +2335,63 @@ fn daemon_log_path() -> PathBuf {
         .join("daemon.log")
 }
 
+/// 从守护进程日志里找「这次启动」写下的错误说明。
+///
+/// 只有日志比授权时刻更新时才认，避免把上一次失败的原因当成本次原因。
+fn last_failure_since_auth(since: Option<std::time::SystemTime>) -> Option<String> {
+    failure_reason_in_log(&daemon_log_path(), since?)
+}
+
+/// 同上，但路径可指定（便于测试）。
+fn failure_reason_in_log(path: &Path, since: std::time::SystemTime) -> Option<String> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    if modified < since {
+        return None;
+    }
+
+    let text = std::fs::read_to_string(path).ok()?;
+    let plain = strip_ansi(&text);
+
+    let lines: Vec<&str> = plain.lines().map(|line| line.trim()).collect();
+    let start = lines.iter().rposition(|line| line.starts_with("Error"))?;
+
+    let mut parts = Vec::new();
+    for line in lines[start..].iter().filter(|line| !line.is_empty()) {
+        parts.push((*line).to_string());
+        if parts.len() >= 3 {
+            break;
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" / "))
+    }
+}
+
+/// 去掉日志里的终端颜色码。
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if let Some('[') = chars.next() {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+
+    out
+}
+
 /// 手动启动守护进程的命令。
 fn manual_daemon_command(config_path: &Path) -> String {
     format!(
@@ -2480,6 +2560,42 @@ mod tests {
 
         action = next_default_action(&action, &proxies);
         assert_eq!(action, ProxyAction::Direct);
+    }
+
+    #[test]
+    fn 日志里的颜色码会被去掉() {
+        let raw = "\u{1b}[2m2026-11-26\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m 启动";
+        assert_eq!(strip_ansi(raw), "2026-11-26  INFO 启动");
+    }
+
+    #[test]
+    fn 能从守护进程日志里抓到启动失败的原因() {
+        let dir = std::env::temp_dir().join(format!("routetile-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.log");
+
+        std::fs::write(
+            &path,
+            "\u{1b}[32m INFO\u{1b}[0m RouteTile daemon 启动中...\nError: 初始化 BPF 管理器失败\n\n\
+             Caused by:\n    0: 加载 BPF 程序失败\n    1: map error: Invalid argument\n",
+        )
+        .unwrap();
+
+        // 日志比授权时刻新：应该报出真实原因
+        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        let reason = failure_reason_in_log(&path, since).expect("应该找到原因");
+        assert!(reason.contains("初始化 BPF 管理器失败"), "实际: {reason}");
+        assert!(reason.contains("加载 BPF 程序失败"), "实际: {reason}");
+
+        // 日志比授权时刻旧：不能拿上一次的错误冒充这次
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(failure_reason_in_log(&path, later).is_none());
+
+        // 日志里没有 Error：不该瞎报
+        std::fs::write(&path, "INFO 一切正常\n").unwrap();
+        assert!(failure_reason_in_log(&path, since).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
