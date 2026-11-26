@@ -1,11 +1,15 @@
 mod ipc;
+mod theme;
 
 use iced::{
     widget::{button, column, container, row, scrollable, text},
-    Application, Command, Element, Length, Settings, Theme, Size,
+    Application, Command, Element, Length, Settings, Theme, Size, Font,
 };
 use routetile_core::Config;
 use ipc::{IpcClient, IpcMessage};
+
+// 像素字体常量
+const PIXEL_FONT: Font = Font::with_name("WenQuanYi Micro Hei Mono");
 
 pub fn main() -> iced::Result {
     RouteTileGui::run(Settings {
@@ -13,6 +17,7 @@ pub fn main() -> iced::Result {
             size: Size::new(1024.0, 768.0),
             ..Default::default()
         },
+        default_font: PIXEL_FONT,
         ..Default::default()
     })
 }
@@ -158,7 +163,7 @@ impl Application for RouteTileGui {
     }
 
     fn theme(&self) -> Theme {
-        Theme::CatppuccinMocha
+        theme::pixel_theme()
     }
 }
 
@@ -257,7 +262,7 @@ impl RouteTileGui {
     }
 }
 
-fn tab_button<'a>(label: &'a str, tab: Tab, current: Tab) -> Element<'a, Message> {
+fn tab_button<'a>(label: &'a str, tab: Tab, _current: Tab) -> Element<'a, Message> {
     let btn = button(text(label).size(16))
         .on_press(Message::TabSelected(tab))
         .padding(10);
