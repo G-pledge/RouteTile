@@ -7,3 +7,7 @@ rustflags = [
   "-C", "link-arg=--disable-memory-builtins",
   "-C", "overflow-checks=off",
 ]
+
+[unstable]
+build-std = ["core"]
+build-std-features = ["compiler-builtins-mem"]

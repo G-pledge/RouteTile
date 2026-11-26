@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
     info!("IPC socket: {}", config.socket_path);
 
     // 加载并附加 BPF 程序
-    let bpf = bpf_manager::BpfManager::new(&args.cgroup)
+    let bpf = bpf_manager::BpfManager::new(&args.cgroup, config.clone())
         .context("初始化 BPF 管理器失败")?;
     info!("BPF 程序已加载并附加到 cgroup");
 
@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
     
     // 启动事件处理循环
     tokio::select! {
-        result = bpf.run_event_loop(config.clone()) => {
+        result = bpf.run_event_loop() => {
             error!("BPF 事件循环退出: {:?}", result);
         }
         result = ipc_server.run() => {
@@ -68,13 +68,14 @@ async fn main() -> Result<()> {
 }
 
 fn init_logging(level: &str) -> Result<()> {
-    use tracing_subscriber::EnvFilter;
-
-    let filter = EnvFilter::try_new(level)
-        .unwrap_or_else(|_| EnvFilter::new("info"));
-
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_max_level(match level {
+            "trace" => tracing::Level::TRACE,
+            "debug" => tracing::Level::DEBUG,
+            "warn" => tracing::Level::WARN,
+            "error" => tracing::Level::ERROR,
+            _ => tracing::Level::INFO,
+        })
         .with_target(false)
         .init();
 

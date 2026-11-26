@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use aya_bpf::{
+use aya_ebpf::{
     bindings::BPF_F_NO_PREALLOC,
     helpers::bpf_get_current_pid_tgid,
     macros::{cgroup_sock_addr, map},
@@ -22,8 +22,8 @@ pub struct ConnEvent {
 
 // 存储拦截到的连接事件（环形缓冲区）
 #[map]
-static EVENTS: aya_bpf::maps::PerfEventArray<ConnEvent> = 
-    aya_bpf::maps::PerfEventArray::with_max_entries(1024, BPF_F_NO_PREALLOC);
+static EVENTS: aya_ebpf::maps::PerfEventArray<ConnEvent> = 
+    aya_ebpf::maps::PerfEventArray::with_max_entries(1024, BPF_F_NO_PREALLOC);
 
 /// Hook connect() 系统调用
 /// 在进程调用 connect() 时触发，可以获取目标地址和端口

@@ -1,13 +1,13 @@
 [package]
 name = "routetile-bpf"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2021"
+authors = ["routetile contributors"]
+license = "MIT"
 
 [dependencies]
-aya-bpf.workspace = true
-aya-log-ebpf.workspace = true
+aya-ebpf = "0.1.0"
+aya-log-ebpf = "0.1.0"
 
 [[bin]]
 name = "routetile-bpf"
