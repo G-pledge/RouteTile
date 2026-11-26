@@ -9,7 +9,7 @@ use routetile_core::Config;
 use ipc::{IpcClient, IpcMessage};
 
 // 像素字体常量
-const PIXEL_FONT: Font = Font::with_name("WenQuanYi Micro Hei Mono");
+const PIXEL_FONT: Font = Font::with_name("Noto Sans Mono CJK SC");
 
 pub fn main() -> iced::Result {
     RouteTileGui::run(Settings {
