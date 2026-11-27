@@ -535,7 +535,6 @@ enum Tab {
     Dashboard,
     Proxies,
     Rules,
-    Connections,
 }
 
 impl Tab {
@@ -544,7 +543,6 @@ impl Tab {
             Tab::Dashboard => "仪表盘",
             Tab::Proxies => "代理",
             Tab::Rules => "规则表",
-            Tab::Connections => "连接",
         }
     }
 }
@@ -1410,8 +1408,6 @@ impl Application for App {
             Space::with_width(Length::Fixed(p(6.0))),
             tab_button(Tab::Rules, self.tab, p(DEV_TEXT)),
             Space::with_width(Length::Fixed(p(6.0))),
-            tab_button(Tab::Connections, self.tab, p(DEV_TEXT)),
-            Space::with_width(Length::Fixed(p(6.0))),
             Space::with_width(Length::Fill),
             actions,
         ]
@@ -1440,7 +1436,6 @@ impl Application for App {
                 Tab::Dashboard => self.dashboard_view(),
                 Tab::Proxies => self.proxies_view(),
                 Tab::Rules => self.rules_view(),
-                Tab::Connections => self.connections_view(),
             })
             .style(PanelKind::Panel)
             .padding(p(12.0))
@@ -1786,12 +1781,13 @@ impl App {
         .into()
     }
 
-    /// 仪表盘下半块：实时连接。行比「连接」页简一点，只留目标 / 程序 / 动作。
+    /// 仪表盘下半块：实时连接，显示时间、目标、程序、命中规则和动作。
     fn dashboard_conn_panel(&self, height: Length) -> El<'_> {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
         let time_col = p(110.0);
         let process_col = p(180.0);
+        let rule_col = p(220.0);
         let action_col = p(110.0);
         let gap = p(8.0);
 
@@ -1804,6 +1800,9 @@ impl App {
             Space::with_width(Length::Fill),
             container(text("程序").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(process_col)),
+            Space::with_width(Length::Fixed(gap)),
+            container(text("命中规则").size(size).style(TextKind::Muted))
+                .width(Length::Fixed(rule_col)),
             Space::with_width(Length::Fixed(gap)),
             container(text("动作").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(action_col)),
@@ -1844,6 +1843,12 @@ impl App {
                     record.time.clone()
                 };
 
+                // 命中的是哪条规则（没命中就走默认动作）
+                let rule = record
+                    .rule_name
+                    .clone()
+                    .unwrap_or_else(|| "默认".to_string());
+
                 rows = rows.push(
                     row![
                         container(text(time).size(size).style(TextKind::Muted))
@@ -1852,11 +1857,18 @@ impl App {
                         text(target).size(size).style(TextKind::Gold),
                         Space::with_width(Length::Fill),
                         container(
-                            text(clip(&process, 8).to_string())
+                            text(clip(&process, 8))
                                 .size(size)
                                 .style(TextKind::Muted)
                         )
                         .width(Length::Fixed(process_col)),
+                        Space::with_width(Length::Fixed(gap)),
+                        container(
+                            text(clip(&rule, 8))
+                                .size(size)
+                                .style(TextKind::Muted)
+                        )
+                        .width(Length::Fixed(rule_col)),
                         Space::with_width(Length::Fixed(gap)),
                         container(
                             text(short_action(&record.action).to_string())
@@ -2129,115 +2141,6 @@ impl App {
 
         scrollable(list).height(Length::Fill).into()
     }
-
-    fn connections_view(&self) -> El<'_> {
-        let p = |n: f32| self.dev(n);
-
-        if self.connections.is_empty() {
-            return empty_panel(
-                "暂无连接",
-                if self.status.running {
-                    "守护进程在线，还没有连接"
-                } else {
-                    "守护进程没运行，采不到连接"
-                },
-                p(DEV_TEXT),
-                p(DEV_BIG),
-            );
-        }
-
-        let small = p(DEV_TEXT);
-        let gap = p(8.0);
-
-        // 表头和每一行用同样的列宽，才对得齐
-        let time_col = p(120.0);
-        let process_col = p(240.0);
-        let rule_col = p(240.0);
-        let action_col = p(120.0);
-
-        // 表头单独一个 row，滚列表的时候不跟着动
-        let header = row![
-                container(text("时间").size(small).style(TextKind::Muted))
-                    .width(Length::Fixed(time_col)),
-                Space::with_width(Length::Fixed(gap)),
-                text("目标").size(small).style(TextKind::Muted),
-                Space::with_width(Length::Fill),
-                container(text("程序").size(small).style(TextKind::Muted))
-                    .width(Length::Fixed(process_col)),
-                Space::with_width(Length::Fixed(gap)),
-                container(text("命中规则").size(small).style(TextKind::Muted))
-                    .width(Length::Fixed(rule_col)),
-                Space::with_width(Length::Fixed(gap)),
-                container(text("动作").size(small).style(TextKind::Muted))
-                    .width(Length::Fixed(action_col)),
-        ]
-        .align_items(iced::Alignment::Center);
-
-        let mut list = column![];
-
-        // 最新的排在最上面
-        for record in self.connections.iter().rev() {
-            let target = format!("{}:{}", record.info.destination, record.info.port);
-            let rule = record.rule_name.clone().unwrap_or_else(|| "默认".to_string());
-            // 拿不到归属进程时显示问号，别让人以为规则里的程序条件生效了
-            let process = record
-                .info
-                .process
-                .clone()
-                .unwrap_or_else(|| "?".to_string());
-            let action_kind = if record.action.contains("拒绝") {
-                TextKind::Red
-            } else if record.action.contains("代理") {
-                TextKind::Cyan
-            } else {
-                TextKind::Green
-            };
-
-            let time = if record.time.is_empty() {
-                "--:--:--".to_string()
-            } else {
-                record.time.clone()
-            };
-
-            list = list.push(
-                container(
-                    row![
-                        container(text(time).size(small).style(TextKind::Muted))
-                            .width(Length::Fixed(time_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        text(target).size(small).style(TextKind::Gold),
-                        Space::with_width(Length::Fill),
-                        // 程序和规则列给固定宽度，几行才对得齐
-                        container(text(clip(&process, 11)).size(small).style(TextKind::Muted))
-                            .width(Length::Fixed(process_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        container(text(clip(&rule, 11)).size(small).style(TextKind::Muted))
-                            .width(Length::Fixed(rule_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        container(
-                            text(short_action(&record.action)).size(small).style(action_kind),
-                        )
-                        .width(Length::Fixed(action_col)),
-                    ]
-                    .align_items(iced::Alignment::Center),
-                )
-                .style(PanelKind::Inset)
-                .padding(p(6.0))
-                .width(Length::Fill),
-            );
-            list = list.push(Space::with_height(Length::Fixed(p(4.0))));
-        }
-
-        column![
-            // 每行都套了一个带边框和 6 的内边距的盒子，表头得让出同样的位置，
-            // 不然「时间」「目标」这些标题跟下面的内容差一条线的宽度
-            container(header).padding([0.0, p(6.0) + self.dev(2.0)]),
-            Space::with_height(Length::Fixed(p(6.0))),
-            scrollable(list).height(Length::Fill),
-        ]
-        .into()
-    }
-
 
     fn stat_block(&self, label: &str, value: &str, kind: TextKind) -> El<'static> {
         let label = label.to_string();
@@ -2977,7 +2880,7 @@ fn describe_match(pattern: &MatchPattern) -> String {
     }
 }
 
-/// 初始标签页，可用 `ROUTETILE_TAB=rules|connections` 指定。
+/// 初始标签页，可用 `ROUTETILE_TAB=proxies|rules` 指定。
 /// 自测用：`ROUTETILE_FORM_PROXY="名字|地址|Http|用户名|密码"` 预填代理表单。
 fn prefilled_proxy_form() -> Option<ProxyForm> {
     let raw = std::env::var("ROUTETILE_FORM_PROXY").ok()?;
@@ -3066,7 +2969,8 @@ fn initial_tab() -> Tab {
     match std::env::var("ROUTETILE_TAB").as_deref() {
         Ok("proxies") => Tab::Proxies,
         Ok("rules") => Tab::Rules,
-        Ok("connections") => Tab::Connections,
+        // 连接表已经并进仪表盘，老脚本里传 connections 就直接落在仪表盘
+        Ok("connections") => Tab::Dashboard,
         _ => Tab::Dashboard,
     }
 }
