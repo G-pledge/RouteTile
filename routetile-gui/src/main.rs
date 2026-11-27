@@ -3,7 +3,7 @@ mod ipc;
 mod theme;
 
 use iced::widget::{
-    button, column, container, row, scrollable, text, text_input, tooltip, Space,
+    button, column, container, pick_list, row, scrollable, text, text_input, tooltip, Space,
 };
 use std::path::{Path, PathBuf};
 use iced::{
@@ -17,7 +17,7 @@ use routetile_core::Config;
 use std::net::SocketAddr;
 
 use ipc::{IpcClient, Status};
-use theme::{ButtonKind, PanelKind, Pixel, TextKind};
+use theme::{ButtonKind, PanelKind, PickKind, Pixel, TextKind};
 
 /// 像素字体（12px 点阵；只在 12 的整数倍字号下锐利）
 const PIXEL: Font = Font::with_name("Ark Pixel 12px Mono zh-Hans");
@@ -91,7 +91,7 @@ enum Message {
     RuleFormRowRemoved(usize),
     RuleFormSubmit,
     RuleFormCancel,
-    DefaultActionSet(ActionKind, usize),
+    DefaultActionPicked(ActionChoice),
 
     // 写盘结果
     SaveDone(Result<String, String>),
@@ -223,6 +223,64 @@ impl ProxyForm {
             proxy_type: self.kind.to_type(),
             auth,
         })
+    }
+}
+
+impl std::fmt::Display for MatchKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// 「其它」行和规则表单里能选的动作：直连 / 拒绝 / 某个代理。
+///
+/// 名称一起带着，因为配置里只存地址和类型，光靠地址分不清两个同名地址的代理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActionChoice {
+    Direct,
+    Reject,
+    Proxy { index: usize, name: String },
+}
+
+impl std::fmt::Display for ActionChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ActionChoice::Direct => write!(f, "直连"),
+            ActionChoice::Reject => write!(f, "拒绝"),
+            ActionChoice::Proxy { name, .. } => write!(f, "{}", name),
+        }
+    }
+}
+
+/// 「其它」行的下拉选项：直连、拒绝，然后每个代理一行。
+fn action_choices(config: &Config) -> Vec<ActionChoice> {
+    let mut choices = vec![ActionChoice::Direct, ActionChoice::Reject];
+
+    for (index, proxy) in config.proxies.iter().enumerate() {
+        choices.push(ActionChoice::Proxy {
+            index,
+            name: proxy.name.clone(),
+        });
+    }
+
+    choices
+}
+
+/// 现在的默认动作对应哪个选项。
+fn current_action_choice(config: &Config) -> Option<ActionChoice> {
+    match &config.default_action {
+        ProxyAction::Direct => Some(ActionChoice::Direct),
+        ProxyAction::Reject => Some(ActionChoice::Reject),
+        ProxyAction::Proxy(_) => selected_proxy_index(&config.default_action, &config.proxies)
+            .and_then(|index| config.proxies.get(index))
+            .map(|proxy| ActionChoice::Proxy {
+                index: config
+                    .proxies
+                    .iter()
+                    .position(|p| p.name == proxy.name)
+                    .unwrap_or(0),
+                name: proxy.name.clone(),
+            }),
     }
 }
 
@@ -989,15 +1047,15 @@ impl Application for App {
             Message::RuleFormCancel => {
                 self.rule_form = None;
             }
-            Message::DefaultActionSet(kind, index) => {
+            Message::DefaultActionPicked(choice) => {
                 let Some(config) = self.config.as_mut() else {
                     return Command::none();
                 };
 
-                let next = match kind {
-                    ActionKind::Direct => ProxyAction::Direct,
-                    ActionKind::Reject => ProxyAction::Reject,
-                    ActionKind::Proxy => match config.proxies.get(index) {
+                let next = match choice {
+                    ActionChoice::Direct => ProxyAction::Direct,
+                    ActionChoice::Reject => ProxyAction::Reject,
+                    ActionChoice::Proxy { index, .. } => match config.proxies.get(index) {
                         Some(proxy) => proxy_action_of(proxy),
                         None => return Command::none(),
                     },
@@ -2042,82 +2100,31 @@ impl App {
 
         // 兜底行排在最下面、编号接着往下排：顺序和「都不命中时」一眼就懂，不用写字解释。
         //
-        // 动作全都摆出来、选中的高亮。以前是点一下换一个，代理一多就得数着点几下，
-        // 而且两个代理地址一样时显示的文字也一样，看着像根本没动。
+        // 动作用下拉列表选。以前是「点一下换一个」，代理一多就得数着点几下；
+        // 更糟的是显示文字只有地址和类型，两个地址一样的代理看着一模一样，像卡住了。
         list = list.push(Space::with_height(Length::Fixed(self.dev(6.0))));
-
-        let mut fallback = column![
-            row![
-                text(format!("{:02}", total + 1)).size(size).style(TextKind::Muted),
-                Space::with_width(Length::Fixed(self.dev(10.0))),
-                text("其它".to_string()).size(size).style(TextKind::Gold),
-                Space::with_width(Length::Fixed(self.dev(10.0))),
-                {
-                    let mut chips = row![].align_items(iced::Alignment::Center);
-                    for (position, kind) in [ActionKind::Direct, ActionKind::Reject]
-                        .iter()
-                        .enumerate()
-                    {
-                        if position > 0 {
-                            chips = chips.push(Space::with_width(Length::Fixed(size * 0.3)));
-                        }
-                        let selected = matches!(
-                            (kind, &config.default_action),
-                            (ActionKind::Direct, ProxyAction::Direct)
-                                | (ActionKind::Reject, ProxyAction::Reject)
-                        );
-                        chips = chips.push(pixel_button(
-                            kind.label(),
-                            if selected { ButtonKind::Primary } else { ButtonKind::Secondary },
-                            Some(Message::DefaultActionSet(*kind, 0)),
-                            size,
-                        ));
-                    }
-                    chips
-                },
-            ]
-            .align_items(iced::Alignment::Center),
-        ];
-
-        // 代理排在下面，每行四个，名字带出来——两个地址一样的代理也分得清
-        let selected_proxy = selected_proxy_index(&config.default_action, &config.proxies);
-
-        for chunk in config.proxies.chunks(4).map(|c| c.to_vec()).collect::<Vec<_>>() {
-            let mut chips = row![
-                Space::with_width(Length::Fixed(self.dev(92.0))),
-            ]
-            .align_items(iced::Alignment::Center);
-
-            for (position, proxy) in chunk.iter().enumerate() {
-                if position > 0 {
-                    chips = chips.push(Space::with_width(Length::Fixed(size * 0.3)));
-                }
-
-                let index = config
-                    .proxies
-                    .iter()
-                    .position(|p| p.name == proxy.name)
-                    .unwrap_or(0);
-                let selected = selected_proxy == Some(index);
-
-                chips = chips.push(pixel_button(
-                    proxy.name.clone(),
-                    if selected { ButtonKind::Primary } else { ButtonKind::Secondary },
-                    Some(Message::DefaultActionSet(ActionKind::Proxy, index)),
-                    size,
-                ));
-            }
-
-            fallback = fallback.push(chips);
-        }
-
-        fallback = fallback.spacing(size * 0.3);
-
         list = list.push(
-            container(fallback)
-                .style(PanelKind::Inset)
-                .padding(self.dev(8.0))
-                .width(Length::Fill),
+            container(
+                row![
+                    text(format!("{:02}", total + 1)).size(size).style(TextKind::Muted),
+                    Space::with_width(Length::Fixed(self.dev(10.0))),
+                    text("其它".to_string()).size(size).style(TextKind::Gold),
+                    Space::with_width(Length::Fixed(self.dev(10.0))),
+                    pick_list(
+                        action_choices(config),
+                        current_action_choice(config),
+                        Message::DefaultActionPicked,
+                    )
+                    .text_size(size)
+                    .padding([size * 0.25, size * 0.5])
+                    .width(Length::Fixed(self.dev(320.0)))
+                    .style(PickKind::Default),
+                ]
+                .align_items(iced::Alignment::Center),
+            )
+            .style(PanelKind::Inset)
+            .padding(self.dev(8.0))
+            .width(Length::Fill),
         );
 
         scrollable(list).height(Length::Fill).into()
@@ -2277,24 +2284,6 @@ fn tab_button(tab: Tab, current: Tab, size: f32) -> El<'static> {
         .style(kind)
         .on_press(Message::TabSelected(tab))
         .into()
-}
-
-/// 比方块按钮窄一档的小按钮：规则里八个类型要挤进一行。
-fn tight_button(
-    label: &str,
-    kind: ButtonKind,
-    press: Option<Message>,
-    size: f32,
-) -> El<'static> {
-    let mut button = button(text(label.to_string()).size(size))
-        .padding([size * 0.26, size * 0.30])
-        .style(kind);
-
-    if let Some(press) = press {
-        button = button.on_press(press);
-    }
-
-    button.into()
 }
 
 /// 一行「标题 + 输入框」。
@@ -2466,34 +2455,21 @@ fn rule_form_view(
 
     for (idx, row) in form.rows.iter().enumerate() {
         let can_remove = form.rows.len() > 1;
-        // 条件类型全都摆出来，选中的那个高亮。以前是「点一下换一个」，
-        // 想切到最后一个得点七下，还得数自己转了几圈。
-        // 八个用窄一档的按钮排一行，省下一条横线的高度。
-        let mut kinds = row![].align_items(iced::Alignment::Center);
-
-        for (position, kind) in MatchKind::ALL.iter().enumerate() {
-            if position > 0 {
-                kinds = kinds.push(Space::with_width(Length::Fixed(size * 0.25)));
-            }
-
-            let style = if row.kind == *kind {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            };
-
-            kinds = kinds.push(tight_button(
-                kind.short_label(),
-                style,
-                Some(Message::RuleFormRowKindSet(idx, *kind)),
-                size,
-            ));
-        }
-
-        body = body.push(kinds);
-
+        // 条件类型用下拉列表选。以前是「点一下换一个」，想切到最后一个得点七下；
+        // 后来改成八个按钮全摆出来，行是清楚了，但一条条件就占掉两行高度。
+        // 下拉一格里全是选项，行高也回到一行。
         body = body.push(
             row![
+                pick_list(
+                    MatchKind::ALL,
+                    Some(row.kind),
+                    move |kind| Message::RuleFormRowKindSet(idx, kind),
+                )
+                .text_size(size)
+                .padding([size * 0.25, size * 0.5])
+                .width(Length::Fixed(size * 8.0))
+                .style(PickKind::Default),
+                Space::with_width(Length::Fixed(size * 0.4)),
                 text_input(row.kind.hint(), &row.value)
                     .size(size)
                     .padding(size * 0.35)
@@ -2562,53 +2538,48 @@ fn rule_form_view(
         action_row = action_row.push(Space::with_width(Length::Fixed(size * 0.3)));
     }
 
-    // 只有一个代理时它就是唯一的去处，直接写成正文；
-    // 有多个代理时由下面那排按钮表示，这儿不再重复写名字
-    if form.action == ActionKind::Proxy && proxies.len() <= 1 {
-        let proxy_name = proxies
-            .get(form.proxy)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "（没有代理）".to_string());
-
+    // 走代理时还要选具体哪个代理：下拉列表，一格里全是名字
+    if form.action == ActionKind::Proxy {
         action_row = action_row.push(Space::with_width(Length::Fixed(size * 0.5)));
-        action_row =
-            action_row.push(text(proxy_name).size(size).style(TextKind::Cyan));
+
+        if proxies.len() > 1 {
+            let choices: Vec<ActionChoice> = proxies
+                .iter()
+                .enumerate()
+                .map(|(index, proxy)| ActionChoice::Proxy {
+                    index,
+                    name: proxy.name.clone(),
+                })
+                .collect();
+
+            let selected = proxies.get(form.proxy).map(|proxy| ActionChoice::Proxy {
+                index: form.proxy,
+                name: proxy.name.clone(),
+            });
+
+            action_row = action_row.push(
+                pick_list(choices, selected, |choice| match choice {
+                    ActionChoice::Proxy { index, .. } => Message::RuleFormProxySet(index),
+                    _ => Message::RuleFormProxySet(0),
+                })
+                .text_size(size)
+                .padding([size * 0.25, size * 0.5])
+                .width(Length::Fixed(size * 8.0))
+                .style(PickKind::Default),
+            );
+        } else if let Some(proxy) = proxies.first() {
+            // 只有一个代理，它就是唯一的去处，写成正文就行
+            action_row = action_row.push(
+                text(proxy.name.clone()).size(size).style(TextKind::Cyan),
+            );
+        } else {
+            action_row = action_row.push(
+                text("（还没有代理）").size(size).style(TextKind::Red),
+            );
+        }
     }
 
     body = body.push(action_row);
-
-    // 多个代理时，把可选的那些按名字摆出来（选中的高亮），
-    // 而不是「点一下换一个代理」——那样有几个代理就得点几下
-    if form.action == ActionKind::Proxy && proxies.len() > 1 {
-        for chunk in proxies.chunks(4).map(|c| c.to_vec()).collect::<Vec<_>>() {
-            let mut chips = row![].align_items(iced::Alignment::Center);
-
-            for (position, proxy) in chunk.iter().enumerate() {
-                if position > 0 {
-                    chips = chips.push(Space::with_width(Length::Fixed(size * 0.3)));
-                }
-
-                let index = proxies
-                    .iter()
-                    .position(|p| p.name == proxy.name)
-                    .unwrap_or(0);
-                let style = if form.proxy == index {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                };
-
-                chips = chips.push(pixel_button(
-                    proxy.name.clone(),
-                    style,
-                    Some(Message::RuleFormProxySet(index)),
-                    size,
-                ));
-            }
-
-            body = body.push(chips);
-        }
-    }
 
     if let Some(error) = &form.error {
         body = body.push(text(error.clone()).size(size).style(TextKind::Red));

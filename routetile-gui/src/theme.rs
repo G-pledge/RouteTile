@@ -8,7 +8,8 @@
 
 use iced::widget::button;
 use iced::widget::container::{self, StyleSheet as _};
-use iced::widget::{rule, scrollable, text, text_input};
+use iced::widget::overlay::menu;
+use iced::widget::{pick_list, rule, scrollable, text, text_input};
 use iced::{Background, Border, Color, Shadow, Vector};
 
 /// 8-bit 复古调色板。
@@ -123,6 +124,13 @@ pub enum PanelKind {
     Modal,
     /// 弹窗背后的遮罩
     Backdrop,
+}
+
+/// 下拉列表的样子。目前只有一种，留着这个枚举是为了以后能区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickKind {
+    #[default]
+    Default,
 }
 
 /// 文字种类。
@@ -382,6 +390,45 @@ impl rule::StyleSheet for Pixel {
             width: self.dev(2.0) as u16,
             radius: iced::border::Radius::from(0.0),
             fill_mode: rule::FillMode::Full,
+        }
+    }
+}
+
+impl pick_list::StyleSheet for Pixel {
+    type Style = PickKind;
+
+    fn active(&self, _style: &Self::Style) -> pick_list::Appearance {
+        pick_list::Appearance {
+            text_color: pal::TEXT,
+            placeholder_color: pal::MUTED,
+            handle_color: pal::GOLD,
+            background: Background::Color(pal::INSET),
+            border: self.border(pal::BORDER_DIM),
+        }
+    }
+
+    fn hovered(&self, _style: &Self::Style) -> pick_list::Appearance {
+        pick_list::Appearance {
+            text_color: pal::TEXT,
+            placeholder_color: pal::MUTED,
+            handle_color: pal::GOLD,
+            background: Background::Color(pal::INSET),
+            border: self.border(pal::BORDER),
+        }
+    }
+}
+
+impl menu::StyleSheet for Pixel {
+    type Style = PickKind;
+
+    fn appearance(&self, _style: &Self::Style) -> menu::Appearance {
+        menu::Appearance {
+            text_color: pal::TEXT,
+            background: Background::Color(pal::PANEL),
+            border: self.border(pal::BORDER),
+            // 选中的那一项反白：金字底黑字，跟激活的页签一个道理
+            selected_text_color: pal::BG,
+            selected_background: Background::Color(pal::GOLD),
         }
     }
 }
