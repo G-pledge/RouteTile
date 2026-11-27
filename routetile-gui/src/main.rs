@@ -69,7 +69,8 @@ enum Message {
     ProxyEdit(usize),
     ProxyDelete(usize),
     ProxyFormName(String),
-    ProxyFormAddr(String),
+    ProxyFormHost(String),
+    ProxyFormPort(String),
     ProxyFormKindSet(ProxyKind),
     ProxyFormUser(String),
     ProxyFormPass(String),
@@ -138,7 +139,10 @@ struct ProxyForm {
     /// Some(下标) 表示在改已有的，None 表示新增
     editing: Option<usize>,
     name: String,
-    addr: String,
+    /// 代理服务器 IP（只填 IP，端口单独一格）
+    host: String,
+    /// 端口
+    port: String,
     kind: ProxyKind,
     user: String,
     pass: String,
@@ -150,7 +154,8 @@ impl ProxyForm {
         Self {
             editing: None,
             name: String::new(),
-            addr: String::new(),
+            host: String::new(),
+            port: String::new(),
             kind: ProxyKind::Http,
             user: String::new(),
             pass: String::new(),
@@ -162,7 +167,8 @@ impl ProxyForm {
         Self {
             editing: Some(index),
             name: proxy.name.clone(),
-            addr: proxy.addr.to_string(),
+            host: proxy.addr.ip().to_string(),
+            port: proxy.addr.port().to_string(),
             kind: ProxyKind::from_type(proxy.proxy_type),
             user: proxy.auth.as_ref().map(|a| a.username.clone()).unwrap_or_default(),
             pass: proxy.auth.as_ref().map(|a| a.password.clone()).unwrap_or_default(),
@@ -177,11 +183,30 @@ impl ProxyForm {
             return Err("名字不能空着，界面上要按名字引用它".to_string());
         }
 
-        let addr: SocketAddr = self
-            .addr
-            .trim()
+        // IPv6 的方括号是 URL 的写法，这儿只要 IP 本身
+        let host = self.host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() {
+            return Err("地址空着：填代理服务器的 IP，比如 127.0.0.1".to_string());
+        }
+
+        let ip: std::net::IpAddr = host
             .parse()
-            .map_err(|_| format!("地址「{}」不对，要写成 IP:端口，比如 127.0.0.1:7897", self.addr.trim()))?;
+            .map_err(|_| format!("地址「{}」不是 IP：要写成 127.0.0.1 这种", host))?;
+
+        let port_text = self.port.trim();
+        if port_text.is_empty() {
+            return Err("端口空着：填代理服务器的端口，比如 7897".to_string());
+        }
+
+        let port: u16 = port_text
+            .parse()
+            .map_err(|_| format!("端口「{}」不对：要填 1-65535 的数字", port_text))?;
+
+        if port == 0 {
+            return Err("端口不能是 0".to_string());
+        }
+
+        let addr = SocketAddr::new(ip, port);
 
         let auth = if self.user.trim().is_empty() && self.pass.trim().is_empty() {
             None
@@ -731,9 +756,14 @@ impl Application for App {
                     form.name = value;
                 }
             }
-            Message::ProxyFormAddr(value) => {
+            Message::ProxyFormHost(value) => {
                 if let Some(form) = self.proxy_form.as_mut() {
-                    form.addr = value;
+                    form.host = value;
+                }
+            }
+            Message::ProxyFormPort(value) => {
+                if let Some(form) = self.proxy_form.as_mut() {
+                    form.port = value;
                 }
             }
             Message::ProxyFormKindSet(kind) => {
@@ -2201,13 +2231,25 @@ fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
             size,
             Message::ProxyFormName
         ),
-        labeled_input(
-            "地址",
-            "127.0.0.1:7897",
-            &form.addr,
-            size,
-            Message::ProxyFormAddr
-        ),
+        // 地址拆成两格：IP 和端口各填各的，不用记「中间要加冒号」这种规矩
+        column![
+            text("地址".to_string()).size(size).style(TextKind::Muted),
+            row![
+                text_input("127.0.0.1", &form.host)
+                    .size(size)
+                    .padding(size * 0.35)
+                    .width(Length::Fill)
+                    .on_input(Message::ProxyFormHost),
+                Space::with_width(Length::Fixed(size * 0.4)),
+                text_input("7897", &form.port)
+                    .size(size)
+                    .padding(size * 0.35)
+                    .width(Length::Fixed(size * 5.0))
+                    .on_input(Message::ProxyFormPort),
+            ]
+            .align_items(iced::Alignment::Center),
+        ]
+        .spacing(size * 0.2),
         // 两个选项都摆出来，选中那个高亮，不用写「点一下换」
         row![
             text("类型").size(size).style(TextKind::Muted),
@@ -2824,7 +2866,14 @@ fn prefilled_proxy_form() -> Option<ProxyForm> {
 
     let mut form = ProxyForm::blank();
     form.name = parts.first().unwrap_or(&"").to_string();
-    form.addr = parts.get(1).unwrap_or(&"").to_string();
+    // 自测里还是写一整个 "IP:端口"，这儿按最后一个冒号拆开
+    let addr = parts.get(1).unwrap_or(&"").to_string();
+    if let Some((host, port)) = addr.rsplit_once(':') {
+        form.host = host.to_string();
+        form.port = port.to_string();
+    } else {
+        form.host = addr;
+    }
     if let Some(kind) = parts.get(2) {
         form.kind = if kind.eq_ignore_ascii_case("socks5") {
             ProxyKind::Socks5
@@ -3136,13 +3185,27 @@ mod tests {
     fn 代理表单会挡住写错的地址() {
         let mut form = ProxyForm::blank();
         form.name = "p".into();
-        form.addr = "127.0.0.1".into();
-        assert!(form.build().is_err(), "少了端口应该报错");
 
-        form.addr = "7897".into();
-        assert!(form.build().is_err());
+        form.host = "127.0.0.1".into();
+        form.port.clear();
+        assert!(form.build().is_err(), "端口空着应该报错");
 
-        form.addr = "127.0.0.1:7897".into();
+        form.host.clear();
+        form.port = "7897".into();
+        assert!(form.build().is_err(), "地址空着应该报错");
+
+        form.host = "local-proxy".into();
+        form.port = "7897".into();
+        assert!(form.build().is_err(), "地址必须是 IP，域名不行");
+
+        form.host = "127.0.0.1".into();
+        form.port = "70000".into();
+        assert!(form.build().is_err(), "端口超出范围应该报错");
+
+        form.port = "0".into();
+        assert!(form.build().is_err(), "端口 0 应该报错");
+
+        form.port = "7897".into();
         assert!(form.build().is_ok());
 
         form.name = "  ".into();
@@ -3150,10 +3213,22 @@ mod tests {
     }
 
     #[test]
+    fn 代理表单认_ipv6_地址() {
+        let mut form = ProxyForm::blank();
+        form.name = "p".into();
+        form.host = "[::1]".into();
+        form.port = "1080".into();
+
+        let built = form.build().unwrap();
+        assert_eq!(built.addr.to_string(), "[::1]:1080");
+    }
+
+    #[test]
     fn 代理表单会带上可选认证() {
         let mut form = ProxyForm::blank();
         form.name = "p".into();
-        form.addr = "127.0.0.1:1080".into();
+        form.host = "127.0.0.1".into();
+        form.port = "1080".into();
         form.user = "u".into();
         form.pass = "p".into();
 
