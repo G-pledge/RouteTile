@@ -6,6 +6,22 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// 当前本地时间，格式 `HH:MM:SS`。
+///
+/// 自己拼而不是拉 chrono：只要时分秒，`localtime_r` 已经够了，
+/// 而且它认系统时区（chrono 还得额外操心 tz 数据）。
+pub fn now_hms() -> String {
+    unsafe {
+        let mut now: libc::time_t = 0;
+        libc::time(&mut now);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "--:--:--".to_string();
+        }
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+}
+
 /// 统计计数器（多 CPU 事件循环共享，所以用原子类型）。
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -98,5 +114,24 @@ impl Recent {
             .lock()
             .map(|queue| queue.iter().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 时间格式是时分秒() {
+        let text = now_hms();
+        assert_eq!(text.len(), 8, "应该是 HH:MM:SS：{}", text);
+
+        let parts: Vec<&str> = text.split(':').collect();
+        assert_eq!(parts.len(), 3, "应该有三段：{}", text);
+
+        let hour: u32 = parts[0].parse().expect("小时要能解析");
+        let min: u32 = parts[1].parse().expect("分钟要能解析");
+        let sec: u32 = parts[2].parse().expect("秒要能解析");
+        assert!(hour < 24 && min < 60 && sec < 60, "取值范围不对：{}", text);
     }
 }

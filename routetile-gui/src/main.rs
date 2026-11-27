@@ -1666,10 +1666,28 @@ impl App {
     fn dashboard_conn_panel(&self, height: Length) -> El<'_> {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
-        let process_col = p(200.0);
+        let time_col = p(110.0);
+        let process_col = p(180.0);
         let action_col = p(110.0);
+        let gap = p(8.0);
+
+        // 表头跟下面每行共用同样的列宽；它放在滚动区外面，滚的时候不会跟着跑
+        let header = row![
+            container(text("时间").size(size).style(TextKind::Muted))
+                .width(Length::Fixed(time_col)),
+            Space::with_width(Length::Fixed(gap)),
+            text("目标").size(size).style(TextKind::Muted),
+            Space::with_width(Length::Fill),
+            container(text("程序").size(size).style(TextKind::Muted))
+                .width(Length::Fixed(process_col)),
+            Space::with_width(Length::Fixed(gap)),
+            container(text("动作").size(size).style(TextKind::Muted))
+                .width(Length::Fixed(action_col)),
+        ]
+        .align_items(iced::Alignment::Center);
 
         let mut rows = column![];
+
         if self.connections.is_empty() {
             rows = rows.push(
                 text(if self.status.running {
@@ -1696,17 +1714,26 @@ impl App {
                     TextKind::Green
                 };
 
+                let time = if record.time.is_empty() {
+                    "--:--:--".to_string()
+                } else {
+                    record.time.clone()
+                };
+
                 rows = rows.push(
                     row![
+                        container(text(time).size(size).style(TextKind::Muted))
+                            .width(Length::Fixed(time_col)),
+                        Space::with_width(Length::Fixed(gap)),
                         text(target).size(size).style(TextKind::Gold),
                         Space::with_width(Length::Fill),
                         container(
-                            text(clip(&process, 9).to_string())
+                            text(clip(&process, 8).to_string())
                                 .size(size)
                                 .style(TextKind::Muted)
                         )
                         .width(Length::Fixed(process_col)),
-                        Space::with_width(Length::Fixed(p(8.0))),
+                        Space::with_width(Length::Fixed(gap)),
                         container(
                             text(short_action(&record.action).to_string())
                                 .size(size)
@@ -1723,6 +1750,8 @@ impl App {
             column![
                 text("连接").size(size).style(TextKind::Muted),
                 Space::with_height(Length::Fixed(p(6.0))),
+                header,
+                Space::with_height(Length::Fixed(p(4.0))),
                 scrollable(rows).height(Length::Fill),
             ],
         )
@@ -1991,12 +2020,16 @@ impl App {
         let gap = p(8.0);
 
         // 表头和每一行用同样的列宽，才对得齐
-        let process_col = p(264.0);
-        let rule_col = p(264.0);
+        let time_col = p(120.0);
+        let process_col = p(240.0);
+        let rule_col = p(240.0);
         let action_col = p(120.0);
 
-        let mut list = column![
-            row![
+        // 表头单独一个 row，滚列表的时候不跟着动
+        let header = row![
+                container(text("时间").size(small).style(TextKind::Muted))
+                    .width(Length::Fixed(time_col)),
+                Space::with_width(Length::Fixed(gap)),
                 text("目标").size(small).style(TextKind::Muted),
                 Space::with_width(Length::Fill),
                 container(text("程序").size(small).style(TextKind::Muted))
@@ -2007,10 +2040,10 @@ impl App {
                 Space::with_width(Length::Fixed(gap)),
                 container(text("动作").size(small).style(TextKind::Muted))
                     .width(Length::Fixed(action_col)),
-            ]
-            .align_items(iced::Alignment::Center),
-            Space::with_height(Length::Fixed(p(4.0))),
-        ];
+        ]
+        .align_items(iced::Alignment::Center);
+
+        let mut list = column![];
 
         // 最新的排在最上面
         for record in self.connections.iter().rev() {
@@ -2030,9 +2063,18 @@ impl App {
                 TextKind::Green
             };
 
+            let time = if record.time.is_empty() {
+                "--:--:--".to_string()
+            } else {
+                record.time.clone()
+            };
+
             list = list.push(
                 container(
                     row![
+                        container(text(time).size(small).style(TextKind::Muted))
+                            .width(Length::Fixed(time_col)),
+                        Space::with_width(Length::Fixed(gap)),
                         text(target).size(small).style(TextKind::Gold),
                         Space::with_width(Length::Fill),
                         // 程序和规则列给固定宽度，几行才对得齐
@@ -2056,7 +2098,14 @@ impl App {
             list = list.push(Space::with_height(Length::Fixed(p(4.0))));
         }
 
-        scrollable(list).height(Length::Fill).into()
+        column![
+            // 每行都套了一个带边框和 6 的内边距的盒子，表头得让出同样的位置，
+            // 不然「时间」「目标」这些标题跟下面的内容差一条线的宽度
+            container(header).padding([0.0, p(6.0) + self.dev(2.0)]),
+            Space::with_height(Length::Fixed(p(6.0))),
+            scrollable(list).height(Length::Fill),
+        ]
+        .into()
     }
 
 

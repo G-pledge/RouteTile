@@ -96,4 +96,8 @@ pub struct ConnectionRecord {
     pub rule_name: Option<String>,
     /// 实际执行的动作，人类可读
     pub action: String,
+    /// 处理这条连接的时刻（本地时间 `HH:MM:SS`）。
+    /// 老版本守护进程不填这个字段，所以给了默认值，界面显示 `--:--:--`。
+    #[serde(default)]
+    pub time: String,
 }

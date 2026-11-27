@@ -172,6 +172,7 @@ impl Relay {
             info: conn.clone(),
             rule_name: rule_match.rule_name.clone(),
             action: action_text.clone(),
+            time: crate::stats::now_hms(),
         });
 
         match &rule_match.action {
