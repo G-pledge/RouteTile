@@ -1544,38 +1544,120 @@ impl App {
         // 代理清单和默认动作这两块以前摆在仪表盘上，其实「代理」页和「规则」页
         // 已经有了，属于重复。仪表盘只留状态、计数和日志。
 
-        // 剩下的版面给日志：它是唯一会自己动的东西，正好填这块空白
+        // 剩下的版面上下分成两块：上面日志，下面实时连接。
+        // 两块都按比例分高度（日志占 2 份、连接占 1 份），窗口再矮也不会有一块被挤没。
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
+        body = body.push(self.dashboard_log_panel(3));
+        body = body.push(Space::with_height(Length::Fixed(p(8.0))));
+        body = body.push(self.dashboard_conn_panel(2));
 
-        let mut log_panel = column![];
+        body.into()
+    }
+
+    /// 仪表盘上半块：日志。最新的排最上面，新行直接出现在眼前。
+    fn dashboard_log_panel(&self, portion: u16) -> El<'_> {
+        let p = |n: f32| self.dev(n);
+
+        let mut lines = column![];
         if self.logs.is_empty() {
-            log_panel = log_panel.push(
+            lines = lines.push(
                 text("暂无记录".to_string())
                     .size(p(DEV_TEXT))
                     .style(TextKind::Muted),
             );
         } else {
-            // 最新的排最上面：新行直接出现在眼前，不用自动滚到底
             for line in self.logs.iter().rev() {
-                log_panel = log_panel.push(text(line.clone()).size(p(DEV_TEXT)).style(log_line_kind(line)));
+                lines = lines.push(
+                    text(line.clone())
+                        .size(p(DEV_TEXT))
+                        .style(log_line_kind(line)),
+                );
             }
         }
 
-        body = body.push(
-            container(
-                column![
-                    text("日志").size(p(DEV_TEXT)).style(TextKind::Muted),
-                    Space::with_height(Length::Fixed(p(6.0))),
-                    scrollable(log_panel).height(Length::Fill),
-                ],
-            )
-            .style(PanelKind::Inset)
-            .padding(p(10.0))
-            .width(Length::Fill)
-            .height(Length::Fill),
-        );
+        container(
+            column![
+                text("日志").size(p(DEV_TEXT)).style(TextKind::Muted),
+                Space::with_height(Length::Fixed(p(6.0))),
+                scrollable(lines).height(Length::Fill),
+            ],
+        )
+        .style(PanelKind::Inset)
+        .padding(p(10.0))
+        .width(Length::Fill)
+        .height(Length::FillPortion(portion))
+        .into()
+    }
 
-        body.into()
+    /// 仪表盘下半块：实时连接。行比「连接」页简一点，只留目标 / 程序 / 动作。
+    fn dashboard_conn_panel(&self, portion: u16) -> El<'_> {
+        let p = |n: f32| self.dev(n);
+        let size = p(DEV_TEXT);
+        let process_col = p(200.0);
+        let action_col = p(110.0);
+
+        let mut rows = column![];
+        if self.connections.is_empty() {
+            rows = rows.push(
+                text(if self.status.running {
+                    "暂无连接".to_string()
+                } else {
+                    "守护进程没运行，采不到连接".to_string()
+                })
+                .size(size)
+                .style(TextKind::Muted),
+            );
+        } else {
+            for record in self.connections.iter().rev() {
+                let target = format!("{}:{}", record.info.destination, record.info.port);
+                let process = record
+                    .info
+                    .process
+                    .clone()
+                    .unwrap_or_else(|| "?".to_string());
+                let kind = if record.action.contains("拒绝") {
+                    TextKind::Red
+                } else if record.action.contains("代理") {
+                    TextKind::Cyan
+                } else {
+                    TextKind::Green
+                };
+
+                rows = rows.push(
+                    row![
+                        text(target).size(size).style(TextKind::Gold),
+                        Space::with_width(Length::Fill),
+                        container(
+                            text(clip(&process, 9).to_string())
+                                .size(size)
+                                .style(TextKind::Muted)
+                        )
+                        .width(Length::Fixed(process_col)),
+                        Space::with_width(Length::Fixed(p(8.0))),
+                        container(
+                            text(short_action(&record.action).to_string())
+                                .size(size)
+                                .style(kind)
+                        )
+                        .width(Length::Fixed(action_col)),
+                    ]
+                    .align_items(iced::Alignment::Center),
+                );
+            }
+        }
+
+        container(
+            column![
+                text("连接").size(size).style(TextKind::Muted),
+                Space::with_height(Length::Fixed(p(6.0))),
+                scrollable(rows).height(Length::Fill),
+            ],
+        )
+        .style(PanelKind::Inset)
+        .padding(p(10.0))
+        .width(Length::Fill)
+        .height(Length::FillPortion(portion))
+        .into()
     }
 
     /// 把内存里的配置写回文件（成功后由 Message::SaveDone 触发热重载）。
