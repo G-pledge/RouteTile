@@ -1564,7 +1564,34 @@ impl App {
             );
         }
 
-        column![body, Space::with_height(Length::Fill)].into()
+        // 剩下的版面给日志：它是唯一会自己动的东西，正好填这块空白
+        body = body.push(Space::with_height(Length::Fixed(p(8.0))));
+
+        let mut log_panel = column![
+            text("日志").size(p(DEV_TEXT)).style(TextKind::Muted),
+        ];
+
+        if self.logs.is_empty() {
+            log_panel = log_panel.push(text("暂无记录".to_string()).size(p(DEV_TEXT)).style(TextKind::Muted));
+        } else {
+            for line in self.logs.iter().rev().take(DASHBOARD_LOG_LINES).collect::<Vec<_>>().iter().rev() {
+                log_panel = log_panel.push(
+                    text((*line).clone())
+                        .size(p(DEV_TEXT))
+                        .style(log_line_kind(line)),
+                );
+            }
+        }
+
+        body = body.push(
+            container(log_panel)
+                .style(PanelKind::Inset)
+                .padding(p(10.0))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
+
+        body.into()
     }
 
     /// 把内存里的配置写回文件（成功后由 Message::SaveDone 触发热重载）。
@@ -1908,17 +1935,7 @@ impl App {
         let mut list = column![];
 
         for line in &self.logs {
-            let kind = if line.contains("失败") || line.contains("拒绝") || line.contains("失去") {
-                TextKind::Red
-            } else if line.starts_with("[IPC]") {
-                TextKind::Cyan
-            } else if line.starts_with("[CONF]") {
-                TextKind::Gold
-            } else {
-                TextKind::Muted
-            };
-
-            list = list.push(text(line).size(p(DEV_TEXT)).style(kind));
+            list = list.push(text(line).size(p(DEV_TEXT)).style(log_line_kind(line)));
         }
 
         container(scrollable(list).height(Length::Fill))
@@ -2260,6 +2277,22 @@ fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAc
                 _ => ProxyAction::Direct,
             }
         }
+    }
+}
+
+/// 仪表盘上留几行日志（再多也看不完，完整的去「日志」页翻）。
+const DASHBOARD_LOG_LINES: usize = 10;
+
+/// 日志行怎么上色：出错红、IPC 青、配置金，其它灰。
+fn log_line_kind(line: &str) -> TextKind {
+    if line.contains("失败") || line.contains("拒绝") || line.contains("失去") {
+        TextKind::Red
+    } else if line.starts_with("[IPC]") {
+        TextKind::Cyan
+    } else if line.starts_with("[CONF]") {
+        TextKind::Gold
+    } else {
+        TextKind::Muted
     }
 }
 
