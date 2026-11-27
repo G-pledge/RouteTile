@@ -138,6 +138,7 @@ async fn main() -> Result<()> {
         args.relay_port,
         std::time::Duration::from_millis(args.sniff_ms),
         args.cgroup.clone(),
+        config.intercept,
     );
 
     // 界面点「停止服务」时用它叫醒主循环

@@ -491,6 +491,8 @@ struct App {
     logs_open: bool,
     /// 最近出过事没有：出过才把日志块摆到仪表盘上
     log_alert: bool,
+    /// 已经提醒过「守护进程是旧版本」了
+    stale_daemon_noted: bool,
     ipc: IpcClient,
     socket_path: String,
     notice: Option<(String, TextKind)>,
@@ -531,6 +533,7 @@ impl Application for App {
                 // 自测用：ROUTETILE_LOG=1 一进来就把日志弹窗打开，方便看排版
                 logs_open: std::env::var("ROUTETILE_LOG").is_ok(),
                 log_alert: false,
+                stale_daemon_noted: false,
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
                 notice: None,
@@ -1207,6 +1210,12 @@ impl Application for App {
             }
             Message::ConnectionsUpdate(result) => {
                 if let Ok(conns) = result {
+                    // 老版本守护进程不带时间字段，界面上会全是横线，
+                    // 与其让人盯着横线猜，不如说一句「重启一下」
+                    if !self.stale_daemon_noted && conns.iter().any(|c| c.time.is_empty()) {
+                        self.stale_daemon_noted = true;
+                        self.log("WM", "守护进程还是旧版本：连接记录里没有时间，重启一次就正常");
+                    }
                     self.connections = conns;
                 }
             }

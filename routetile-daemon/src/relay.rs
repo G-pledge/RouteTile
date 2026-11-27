@@ -12,6 +12,7 @@ use crate::sniff::{self, Sniffed};
 use crate::stats::{Recent, SharedStats};
 use anyhow::Result;
 use routetile_core::types::ConnectionInfo;
+use routetile_core::config::InterceptScope;
 use routetile_core::{ConnectionRecord, Protocol, ProxyAction, RuleEngine};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
@@ -31,6 +32,8 @@ pub struct Relay {
     sniff_budget: Duration,
     /// 路由组路径（要查连接归属哪个程序时用）
     cgroup: PathBuf,
+    /// 接管范围：决定查归属进程时扫哪些进程
+    intercept: InterceptScope,
 }
 
 impl Relay {
@@ -41,6 +44,7 @@ impl Relay {
         port: u16,
         sniff_budget: Duration,
         cgroup: PathBuf,
+        intercept: InterceptScope,
     ) -> Self {
         Self {
             engine,
@@ -49,6 +53,7 @@ impl Relay {
             port,
             sniff_budget,
             cgroup,
+            intercept,
         }
     }
 
@@ -99,13 +104,12 @@ impl Relay {
     ///
     /// 拆出来是为了能直接测：测试里不需要真的装 nftables 规则。
     pub async fn handle_orig(&self, client: TcpStream, orig: SocketAddr) -> Result<()> {
-        // 只有配置里存在域名规则时才值得花时间嗅探；
-        // 只有配置里存在进程规则时才值得去查连接的归属进程
-        let (needs_domain, needs_process) = self
+        // 只有配置里存在域名规则时才值得花时间嗅探
+        let needs_domain = self
             .engine
             .read()
-            .map(|engine| (engine.uses_domain_rules(), engine.uses_process_rules()))
-            .unwrap_or((false, false));
+            .map(|engine| engine.uses_domain_rules())
+            .unwrap_or(false);
 
         let host = if needs_domain {
             match sniff::sniff_host(&client, orig.port(), self.sniff_budget).await {
@@ -124,14 +128,23 @@ impl Relay {
             None => proxy_handler::ip_target(orig.ip(), orig.port()),
         };
 
-        // 重定向过来的连接，客户端地址是 127.0.0.1:<原端口>，端口没变，
-        // 所以能反查出是哪个程序发起的
-        let owner = if needs_process {
-            let port = client.local_addr().map(|addr| addr.port()).unwrap_or(0);
-            let candidates = proc_lookup::cgroup_pids(&self.cgroup);
-            proc_lookup::owner_of_local_port(port, &candidates)
-        } else {
-            None
+        // 重定向过来的连接，对端地址是 127.0.0.1:<客户端原端口>，端口没变，
+        // 所以能反查出是哪个程序发起的。
+        //
+        // 这里不再看「配置里有没有程序规则」：界面每一行都要显示程序，
+        // 没配程序规则也得认出来。查法跟着接管范围走：
+        // 只管路由组时只扫组里的进程，全部接管时只能扫全机。
+        let owner = {
+            // 注意是 peer 不是 local：local 是中继自己的监听端口（12345），
+            // 拿它去查只会查出守护进程自己
+            let port = client.peer_addr().map(|addr| addr.port()).unwrap_or(0);
+            match self.intercept {
+                InterceptScope::Cgroup => {
+                    let candidates = proc_lookup::cgroup_pids(&self.cgroup);
+                    proc_lookup::owner_of_local_port(port, &candidates)
+                }
+                InterceptScope::All => proc_lookup::owner_of_local_port_anywhere(port),
+            }
         };
 
         let (pid, process, exe) = match owner.and_then(proc_lookup::process_info) {
@@ -142,9 +155,9 @@ impl Relay {
             None => (0, None, None),
         };
 
-        if needs_process && pid == 0 {
+        if pid == 0 {
             debug!(
-                "查不到 {}:{} 的归属进程，带「程序」条件的规则不会命中",
+                "查不到 {}:{} 的归属进程，界面会显示问号，带「程序」条件的规则也不会命中",
                 dest.host(),
                 dest.port()
             );
@@ -339,6 +352,7 @@ mod tests {
             0,
             Duration::from_millis(30),
             PathBuf::from("/sys/fs/cgroup/routetile"),
+            routetile_core::config::InterceptScope::Cgroup,
         ));
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -376,6 +390,70 @@ mod tests {
         assert_eq!(roundtrip(client).await, b"ping-pong");
         assert_eq!(stats.snapshot().direct, 1);
         assert_eq!(stats.snapshot().proxied, 0);
+    }
+
+    /// 连接记录里必须带着「发起它的程序」和「时间」。
+    ///
+    /// 用一个真实的外部进程去连，才分得清「查对了」和「查成自己」：
+    /// 如果拿中继自己的端口去反查（写成 local_addr），查到的是本进程。
+    #[tokio::test]
+    async fn 连接记录带着程序名和时间() {
+        let recent = Recent::shared();
+        let stats = crate::stats::Stats::shared();
+
+        let mut config = base_config();
+        config.intercept = routetile_core::config::InterceptScope::All;
+
+        let relay = Arc::new(Relay::new(
+            Arc::new(RwLock::new(RuleEngine::new(config))),
+            stats,
+            Arc::clone(&recent),
+            0,
+            Duration::from_millis(30),
+            PathBuf::from("/sys/fs/cgroup/routetile"),
+            routetile_core::config::InterceptScope::All,
+        ));
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let listen_port = listener.local_addr().unwrap().port();
+
+        let mut client = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                "import socket,time\ns=socket.create_connection(('127.0.0.1',{listen_port}))\ntime.sleep(5)"
+            ))
+            .spawn()
+            .expect("起不了客户端子进程");
+
+        let (relay_side, _peer) =
+            tokio::task::spawn_blocking(move || listener.accept().unwrap())
+                .await
+                .unwrap();
+        relay_side.set_nonblocking(true).unwrap();
+        let relay_side = TcpStream::from_std(relay_side).unwrap();
+
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        tokio::spawn(async move {
+            let _ = relay.handle_orig(relay_side, target).await;
+        });
+
+        let mut records = Vec::new();
+        for _ in 0..100 {
+            records = recent.snapshot();
+            if !records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = client.kill();
+        let _ = client.wait();
+
+        assert_eq!(records.len(), 1, "应该记下一条连接");
+        let record = &records[0];
+        assert_eq!(record.info.pid, client.id(), "查到的是别人，不是发起连接的那个进程");
+        assert_eq!(record.info.process.as_deref(), Some("python3"), "程序名不对");
+        assert_eq!(record.time.len(), 8, "时间应该是 HH:MM:SS：{}", record.time);
     }
 
     #[tokio::test]

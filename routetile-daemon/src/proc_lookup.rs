@@ -6,7 +6,10 @@
 //! 1. 从 `/proc/net/tcp` 找到本地端口对应的 socket inode
 //! 2. 在候选进程的 `/proc/<pid>/fd/*` 里找到谁持有这个 inode
 //!
-//! 候选进程只取路由组里的那些（只有它们才可能被重定向），所以扫描量很小。
+//! 候选进程分两种：
+//! - 「只管路由组」模式下只扫组里的进程，很快
+//! - 「全部接管」模式下整机都可能是发起者，只能扫所有进程的 fd，
+//!   本机实测 3400 个 fd 约 10ms（Python 量），Rust 更快，够用
 
 /// 进程的展示信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +56,38 @@ pub fn owner_of_local_port(port: u16, candidates: &[u32]) -> Option<u32> {
         // 一个进程可能持有多个 socket，逐个比
         if holds_any(*pid, &inodes) {
             return Some(*pid);
+        }
+    }
+
+    None
+}
+
+/// 全机反查：不限定候选进程，扫所有进程的 fd 找谁拿着这个端口。
+///
+/// 「全部接管」模式下必须用这个——路由组里一个进程都没有，
+/// 只扫组里的进程会永远查不到归属，界面上就全是问号。
+pub fn owner_of_local_port_anywhere(port: u16) -> Option<u32> {
+    let inodes = inodes_on_port(port);
+    if inodes.is_empty() {
+        return None;
+    }
+
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return None;
+    };
+
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+
+        // 每个进程看一眼它的 fd 就能判定，命中就立刻返回
+        if holds_any(pid, &inodes) {
+            return Some(pid);
         }
     }
 
@@ -214,5 +249,43 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::io::stdout().flush();
+    }
+
+    /// 「全部接管」模式那条路：不给候选进程，靠扫全机找。
+    #[test]
+    fn 不点名也能全机反查出进程号() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("监听失败");
+        let port = listener.local_addr().unwrap().port();
+
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                "import socket,time\n\
+                 s=socket.create_connection(('127.0.0.1',{port}))\n\
+                 print(s.getsockname()[1], flush=True)\n\
+                 time.sleep(5)"
+            ))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("起不了子进程");
+
+        let (_, _) = listener.accept().expect("没连上来");
+
+        let mut buf = [0u8; 32];
+        let mut out = child.stdout.take().unwrap();
+        let n = out.read(&mut buf).expect("读不到子进程输出");
+        let local_port: u16 = String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse()
+            .expect("解析端口失败");
+
+        assert_eq!(
+            owner_of_local_port_anywhere(local_port),
+            Some(child.id()),
+            "全机反查失败"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
