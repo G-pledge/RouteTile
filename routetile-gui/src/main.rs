@@ -84,8 +84,8 @@ enum Message {
     RuleMove(usize, i32),
     RuleFormName(String),
     RuleFormActionSet(ActionKind),
-    RuleFormProxyCycled,
-    RuleFormRowKindCycled(usize),
+    RuleFormProxySet(usize),
+    RuleFormRowKindSet(usize, MatchKind),
     RuleFormRowValue(usize, String),
     RuleFormRowAdded,
     RuleFormRowRemoved(usize),
@@ -240,6 +240,32 @@ enum MatchKind {
 }
 
 impl MatchKind {
+    /// 界面上按这个顺序摆开，选中那个高亮。
+    const ALL: [MatchKind; 8] = [
+        MatchKind::Process,
+        MatchKind::Domain,
+        MatchKind::DomainSuffix,
+        MatchKind::DomainKeyword,
+        MatchKind::HostGlob,
+        MatchKind::IpCidr,
+        MatchKind::Port,
+        MatchKind::PortRange,
+    ];
+
+    /// 按钮上用的短标签：八个并排摆得下，靠输入框里的示例补足细节。
+    fn short_label(self) -> &'static str {
+        match self {
+            MatchKind::Process => "程序",
+            MatchKind::Domain => "域名",
+            MatchKind::DomainSuffix => "后缀",
+            MatchKind::DomainKeyword => "关键词",
+            MatchKind::HostGlob => "通配",
+            MatchKind::IpCidr => "网段",
+            MatchKind::Port => "端口",
+            MatchKind::PortRange => "端口段",
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             MatchKind::Process => "程序",
@@ -263,19 +289,6 @@ impl MatchKind {
             MatchKind::IpCidr => "10.0.0.0/8 或 1.2.3.4",
             MatchKind::Port => "443",
             MatchKind::PortRange => "80-90",
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            MatchKind::Process => MatchKind::Domain,
-            MatchKind::Domain => MatchKind::DomainSuffix,
-            MatchKind::DomainSuffix => MatchKind::DomainKeyword,
-            MatchKind::DomainKeyword => MatchKind::HostGlob,
-            MatchKind::HostGlob => MatchKind::IpCidr,
-            MatchKind::IpCidr => MatchKind::Port,
-            MatchKind::Port => MatchKind::PortRange,
-            MatchKind::PortRange => MatchKind::Process,
         }
     }
 
@@ -903,19 +916,19 @@ impl Application for App {
                     form.action = kind;
                 }
             }
-            Message::RuleFormProxyCycled => {
-                let count = self.config.as_ref().map_or(0, |c| c.proxies.len());
+            Message::RuleFormProxySet(index) => {
                 if let Some(form) = self.rule_form.as_mut() {
-                    if count > 0 {
-                        form.proxy = (form.proxy + 1) % count;
-                    }
+                    form.proxy = index;
                 }
             }
-            Message::RuleFormRowKindCycled(row) => {
+            Message::RuleFormRowKindSet(row, kind) => {
                 if let Some(form) = self.rule_form.as_mut() {
                     if let Some(row) = form.rows.get_mut(row) {
-                        row.kind = row.kind.next();
-                        row.value.clear();
+                        // 换了类型，旧的值多半不再适用（端口换成域名之类），清掉
+                        if row.kind != kind {
+                            row.kind = kind;
+                            row.value.clear();
+                        }
                     }
                 }
             }
@@ -2195,6 +2208,24 @@ fn tab_button(tab: Tab, current: Tab, size: f32) -> El<'static> {
         .into()
 }
 
+/// 比方块按钮窄一档的小按钮：规则里八个类型要挤进一行。
+fn tight_button(
+    label: &str,
+    kind: ButtonKind,
+    press: Option<Message>,
+    size: f32,
+) -> El<'static> {
+    let mut button = button(text(label.to_string()).size(size))
+        .padding([size * 0.26, size * 0.30])
+        .style(kind);
+
+    if let Some(press) = press {
+        button = button.on_press(press);
+    }
+
+    button.into()
+}
+
 /// 一行「标题 + 输入框」。
 fn labeled_input(
     label: &str,
@@ -2222,8 +2253,26 @@ fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
         "新增代理服务器"
     };
 
+    // 保存 / 取消放在标题行右边：表单再长按钮也不会被挤到看不见的地方
     let mut body = column![
-        text(title.to_string()).size(size).style(TextKind::Gold),
+        row![
+            text(title.to_string()).size(size).style(TextKind::Gold),
+            Space::with_width(Length::Fill),
+            pixel_button(
+                "保存并生效",
+                ButtonKind::Primary,
+                Some(Message::ProxyFormSubmit),
+                size
+            ),
+            Space::with_width(Length::Fixed(size * 0.4)),
+            pixel_button(
+                "取消",
+                ButtonKind::Secondary,
+                Some(Message::ProxyFormCancel),
+                size
+            ),
+        ]
+        .align_items(iced::Alignment::Center),
         labeled_input(
             "名字",
             "local-proxy",
@@ -2295,20 +2344,6 @@ fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
         body = body.push(text(error.clone()).size(size).style(TextKind::Red));
     }
 
-    body = body.push(
-        row![
-            pixel_button(
-                "保存并生效",
-                ButtonKind::Primary,
-                Some(Message::ProxyFormSubmit),
-                size
-            ),
-            Space::with_width(Length::Fixed(size * 0.6)),
-            pixel_button("取消", ButtonKind::Secondary, Some(Message::ProxyFormCancel), size),
-        ]
-        .align_items(iced::Alignment::Center),
-    );
-
     container(body)
         .style(PanelKind::Accent)
         .padding(size * 0.8)
@@ -2328,8 +2363,26 @@ fn rule_form_view(
         "新增规则"
     };
 
+    // 保存 / 取消放在标题行右边，长表单也不会把按钮滚到看不见
     let mut body = column![
-        text(title.to_string()).size(size).style(TextKind::Gold),
+        row![
+            text(title.to_string()).size(size).style(TextKind::Gold),
+            Space::with_width(Length::Fill),
+            pixel_button(
+                "保存并生效",
+                ButtonKind::Primary,
+                Some(Message::RuleFormSubmit),
+                size
+            ),
+            Space::with_width(Length::Fixed(size * 0.4)),
+            pixel_button(
+                "取消",
+                ButtonKind::Secondary,
+                Some(Message::RuleFormCancel),
+                size
+            ),
+        ]
+        .align_items(iced::Alignment::Center),
         labeled_input(
             "规则名",
             "GitHub 走代理",
@@ -2342,15 +2395,34 @@ fn rule_form_view(
 
     for (idx, row) in form.rows.iter().enumerate() {
         let can_remove = form.rows.len() > 1;
+        // 条件类型全都摆出来，选中的那个高亮。以前是「点一下换一个」，
+        // 想切到最后一个得点七下，还得数自己转了几圈。
+        // 八个用窄一档的按钮排一行，省下一条横线的高度。
+        let mut kinds = row![].align_items(iced::Alignment::Center);
+
+        for (position, kind) in MatchKind::ALL.iter().enumerate() {
+            if position > 0 {
+                kinds = kinds.push(Space::with_width(Length::Fixed(size * 0.25)));
+            }
+
+            let style = if row.kind == *kind {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
+
+            kinds = kinds.push(tight_button(
+                kind.short_label(),
+                style,
+                Some(Message::RuleFormRowKindSet(idx, *kind)),
+                size,
+            ));
+        }
+
+        body = body.push(kinds);
+
         body = body.push(
             row![
-                pixel_button(
-                    row.kind.label(),
-                    ButtonKind::Secondary,
-                    Some(Message::RuleFormRowKindCycled(idx)),
-                    size
-                ),
-                Space::with_width(Length::Fixed(size * 0.4)),
                 text_input(row.kind.hint(), &row.value)
                     .size(size)
                     .padding(size * 0.35)
@@ -2419,49 +2491,57 @@ fn rule_form_view(
         action_row = action_row.push(Space::with_width(Length::Fixed(size * 0.3)));
     }
 
-    if form.action == ActionKind::Proxy {
+    // 只有一个代理时它就是唯一的去处，直接写成正文；
+    // 有多个代理时由下面那排按钮表示，这儿不再重复写名字
+    if form.action == ActionKind::Proxy && proxies.len() <= 1 {
         let proxy_name = proxies
             .get(form.proxy)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "（没有代理）".to_string());
 
         action_row = action_row.push(Space::with_width(Length::Fixed(size * 0.5)));
-        // 只有一个代理时它就是唯一的去处，写成正文；有多个才是可点的选择器
-        if proxies.len() > 1 {
-            action_row = action_row.push(pixel_button(
-                proxy_name,
-                ButtonKind::Secondary,
-                Some(Message::RuleFormProxyCycled),
-                size,
-            ));
-        } else {
-            action_row = action_row.push(
-                text(proxy_name)
-                    .size(size)
-                    .style(TextKind::Cyan),
-            );
-        }
+        action_row =
+            action_row.push(text(proxy_name).size(size).style(TextKind::Cyan));
     }
 
     body = body.push(action_row);
 
+    // 多个代理时，把可选的那些按名字摆出来（选中的高亮），
+    // 而不是「点一下换一个代理」——那样有几个代理就得点几下
+    if form.action == ActionKind::Proxy && proxies.len() > 1 {
+        for chunk in proxies.chunks(4).map(|c| c.to_vec()).collect::<Vec<_>>() {
+            let mut chips = row![].align_items(iced::Alignment::Center);
+
+            for (position, proxy) in chunk.iter().enumerate() {
+                if position > 0 {
+                    chips = chips.push(Space::with_width(Length::Fixed(size * 0.3)));
+                }
+
+                let index = proxies
+                    .iter()
+                    .position(|p| p.name == proxy.name)
+                    .unwrap_or(0);
+                let style = if form.proxy == index {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                };
+
+                chips = chips.push(pixel_button(
+                    proxy.name.clone(),
+                    style,
+                    Some(Message::RuleFormProxySet(index)),
+                    size,
+                ));
+            }
+
+            body = body.push(chips);
+        }
+    }
+
     if let Some(error) = &form.error {
         body = body.push(text(error.clone()).size(size).style(TextKind::Red));
     }
-
-    body = body.push(
-        row![
-            pixel_button(
-                "保存并生效",
-                ButtonKind::Primary,
-                Some(Message::RuleFormSubmit),
-                size
-            ),
-            Space::with_width(Length::Fixed(size * 0.6)),
-            pixel_button("取消", ButtonKind::Secondary, Some(Message::RuleFormCancel), size),
-        ]
-        .align_items(iced::Alignment::Center),
-    );
 
     container(body)
         .style(PanelKind::Accent)
