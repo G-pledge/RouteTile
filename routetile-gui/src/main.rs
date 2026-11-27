@@ -7,7 +7,7 @@ use iced::widget::{
 };
 use std::path::{Path, PathBuf};
 use iced::{
-    clipboard, Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
+    Application, Command, Element, Font, Length, Pixels, Settings, Size, Subscription,
 };
 use routetile_core::config::{InterceptScope, NamedProxy, Rule, RuleAction};
 use routetile_core::types::{
@@ -54,7 +54,8 @@ enum Message {
     ConfigLoaded(Result<(Config, PathBuf, bool), String>),
     StartFinished(Result<(), String>),
     StopFinished(Result<String, String>),
-    CopyText(String),
+    LogOpen,
+    LogClose,
     StartDaemon,
     StopDaemon,
     ReloadConfig,
@@ -486,6 +487,10 @@ struct App {
     /// 正在运行的程序名（规则表单里点一下就填上）
     process_names: Vec<String>,
     connections: Vec<ConnectionRecord>,
+    /// 全量日志弹窗开着没有
+    logs_open: bool,
+    /// 最近出过事没有：出过才把日志块摆到仪表盘上
+    log_alert: bool,
     ipc: IpcClient,
     socket_path: String,
     notice: Option<(String, TextKind)>,
@@ -523,6 +528,9 @@ impl Application for App {
                 pid_input: String::new(),
                 process_names: Vec::new(),
                 connections: Vec::new(),
+                // 自测用：ROUTETILE_LOG=1 一进来就把日志弹窗打开，方便看排版
+                logs_open: std::env::var("ROUTETILE_LOG").is_ok(),
+                log_alert: false,
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
                 notice: None,
@@ -564,6 +572,15 @@ impl Application for App {
                     );
                     let proxy_count = config.proxies.len();
                     self.config = Some(config);
+
+                    // 没有 pkexec 就没法从界面提权，只能让用户自己去终端跑；
+                    // 完整命令放进日志，界面上的提示才有地方兑现。
+                    if !pkexec_available() {
+                        self.log(
+                            "WM",
+                            &format!("手动启动命令：{}", manual_daemon_command(&path)),
+                        );
+                    }
 
                     if created {
                         self.log("CONF", "第一次运行：已自动建好配置文件");
@@ -628,7 +645,7 @@ impl Application for App {
                     // 命令本身够长，别塞进提示行里；放进「日志」页备查
                     self.log("WM", &format!("手动启动命令：{}", manual));
                     self.notice = Some((
-                        format!("自动启动失败：{}。可以用 ▤ 复制启动命令到终端跑", why),
+                        format!("自动启动失败：{}。手动命令记在 ▤ 日志里", why),
                         TextKind::Red,
                     ));
                 }
@@ -985,9 +1002,13 @@ impl Application for App {
                     self.notice = Some((format!("放进路由组失败：{}", e), TextKind::Red));
                 }
             },
-            Message::CopyText(what) => {
-                self.log("UI", &format!("已复制：{}", what));
-                return clipboard::write(what);
+            Message::LogOpen => {
+                // 打开就等于看过了，仪表盘把日志块收回去
+                self.log_alert = false;
+                self.logs_open = true;
+            }
+            Message::LogClose => {
+                self.logs_open = false;
             }
             Message::ReloadConfig => {
                 let client = self.ipc.clone();
@@ -1015,6 +1036,8 @@ impl Application for App {
                             // 下面那行状态提示已经说了「在线」，这里不再重复
                             self.log("IPC", "已连接到守护进程");
                             self.notice = None;
+                            // 起来了说明上次的毛病过去了，日志块收回去
+                            self.log_alert = false;
                         }
                         if status.running {
                             self.start_pending = None;
@@ -1246,11 +1269,9 @@ impl Application for App {
             Space::with_width(Length::Fixed(p(4.0))),
             icon_action(
                 "▤",
-                "复制启动命令",
+                "日志",
                 ButtonKind::Secondary,
-                self.config_path
-                    .clone()
-                    .map(|path| Message::CopyText(manual_daemon_command(&path))),
+                Some(Message::LogOpen),
                 p(DEV_TEXT)
             ),
             Space::with_width(Length::Fixed(p(12.0))),
@@ -1274,7 +1295,9 @@ impl Application for App {
 
         // 有表单在编辑时，正文整块换成「遮罩 + 弹窗」，背后的列表不再渲染，
         // 就不会出现点了列表却改到表单的情况
-        let body: El = if let Some(form) = &self.proxy_form {
+        let body: El = if self.logs_open {
+            self.modal(self.log_modal_view())
+        } else if let Some(form) = &self.proxy_form {
             self.modal(proxy_form_view(form, self.dev(DEV_TEXT)))
         } else if let Some(form) = &self.rule_form {
             let proxies = self
@@ -1363,7 +1386,7 @@ impl App {
     }
 
     /// 把表单包成弹窗：背后一层遮罩，中间一个带投影的对话框。
-    fn modal(&self, card: El<'static>) -> El<'_> {
+    fn modal<'a>(&'a self, card: El<'a>) -> El<'a> {
         let size = self.dev(DEV_TEXT);
 
         container(
@@ -1382,7 +1405,12 @@ impl App {
     }
 
     fn log(&mut self, level: &str, message: &str) {
-        self.logs.push(format!("[{}] {}", level, message));
+        let line = format!("[{}] {}", level, message);
+        // 出过事就把仪表盘的日志块叫出来，不用人自己盯着
+        if log_line_is_error(&line) {
+            self.log_alert = true;
+        }
+        self.logs.push(line);
         if self.logs.len() > 500 {
             self.logs.remove(0);
         }
@@ -1471,7 +1499,7 @@ impl App {
                     "配置里还没有代理服务器：先去「代理」页加一个".to_string()
                 }
                 (Some(_), false) if !pkexec_available() => {
-                    "这台机器没有 pkexec，弹不出密码框：点 ▤ 把启动命令复制到终端里跑".to_string()
+                    "这台机器没有 pkexec：在终端里 sudo 跑 routetile-daemon，命令在 ▤ 日志里".to_string()
                 }
                 (Some(_), false) => "还没启动".to_string(),
                 (Some(_), true) => "● 守护进程在线".to_string(),
@@ -1544,18 +1572,63 @@ impl App {
         // 代理清单和默认动作这两块以前摆在仪表盘上，其实「代理」页和「规则」页
         // 已经有了，属于重复。仪表盘只留状态、计数和日志。
 
-        // 剩下的版面上下分成两块：上面日志，下面实时连接。
-        // 两块都按比例分高度（日志占 2 份、连接占 1 份），窗口再矮也不会有一块被挤没。
+        // 日志不常驻：跑得好好的时候它就永远是启动那几行，白占地方。
+        // 出过事（有红色的行进来）才把它摆出来，和连接块按 2:3 分下半截。
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-        body = body.push(self.dashboard_log_panel(3));
-        body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-        body = body.push(self.dashboard_conn_panel(2));
+        if self.log_alert {
+            body = body.push(self.dashboard_log_panel(Length::FillPortion(2)));
+            body = body.push(Space::with_height(Length::Fixed(p(8.0))));
+            body = body.push(self.dashboard_conn_panel(Length::FillPortion(3)));
+        } else {
+            body = body.push(self.dashboard_conn_panel(Length::Fill));
+        }
 
         body.into()
     }
 
+    /// 全量日志弹窗。仪表盘平时不显示日志，想翻就来这里。
+    fn log_modal_view(&self) -> El<'_> {
+        let p = |n: f32| self.dev(n);
+        let size = p(DEV_TEXT);
+
+        let mut lines = column![];
+        if self.logs.is_empty() {
+            lines = lines.push(
+                text("暂无记录".to_string())
+                    .size(size)
+                    .style(TextKind::Muted),
+            );
+        } else {
+            for line in self.logs.iter().rev() {
+                lines = lines.push(text(line.clone()).size(size).style(log_line_kind(line)));
+            }
+        }
+
+        // 表单自己有金框，日志没有，所以这儿得自己画一圈，不然弹窗没边
+        container(column![
+            row![
+                text("日志".to_string()).size(size).style(TextKind::Gold),
+                Space::with_width(Length::Fill),
+                pixel_button(
+                    "关闭",
+                    ButtonKind::Secondary,
+                    Some(Message::LogClose),
+                    size
+                ),
+            ]
+            .align_items(iced::Alignment::Center),
+            Space::with_height(Length::Fixed(p(8.0))),
+            // 高度必须给死：弹窗里是「跟着内容缩」，再写 Fill 会缩成 0，
+            // 结果框自己没画出来，内容却溢出到框外面去
+            scrollable(lines).height(Length::Fixed(p(420.0))),
+        ])
+        .style(PanelKind::Accent)
+        .padding(size * 0.8)
+        .into()
+    }
+
     /// 仪表盘上半块：日志。最新的排最上面，新行直接出现在眼前。
-    fn dashboard_log_panel(&self, portion: u16) -> El<'_> {
+    fn dashboard_log_panel(&self, height: Length) -> El<'_> {
         let p = |n: f32| self.dev(n);
 
         let mut lines = column![];
@@ -1585,12 +1658,12 @@ impl App {
         .style(PanelKind::Inset)
         .padding(p(10.0))
         .width(Length::Fill)
-        .height(Length::FillPortion(portion))
+        .height(height)
         .into()
     }
 
     /// 仪表盘下半块：实时连接。行比「连接」页简一点，只留目标 / 程序 / 动作。
-    fn dashboard_conn_panel(&self, portion: u16) -> El<'_> {
+    fn dashboard_conn_panel(&self, height: Length) -> El<'_> {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
         let process_col = p(200.0);
@@ -1656,7 +1729,7 @@ impl App {
         .style(PanelKind::Inset)
         .padding(p(10.0))
         .width(Length::Fill)
-        .height(Length::FillPortion(portion))
+        .height(height)
         .into()
     }
 
@@ -2324,8 +2397,13 @@ fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAc
 }
 
 /// 日志行怎么上色：出错红、IPC 青、配置金，其它灰。
+/// 这行算不算「出事」。算的话仪表盘会把日志块摆出来。
+fn log_line_is_error(line: &str) -> bool {
+    line.contains("失败") || line.contains("失去") || line.contains("拒绝")
+}
+
 fn log_line_kind(line: &str) -> TextKind {
-    if line.contains("失败") || line.contains("拒绝") || line.contains("失去") {
+    if log_line_is_error(line) {
         TextKind::Red
     } else if line.starts_with("[IPC]") {
         TextKind::Cyan
@@ -3230,5 +3308,18 @@ mod tests {
         assert!(!path.with_extension("toml.tmp").exists(), "临时文件应该被改名掉");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn 出事的那几行才算出事() {
+        // 这几行会把仪表盘的日志块叫出来
+        assert!(log_line_is_error("[IPC] 与守护进程失去联系"));
+        assert!(log_line_is_error("[WM] 自动启动失败：授权被取消"));
+        assert!(log_line_is_error("[CGRP] 放进路由组失败：权限不够"));
+
+        // 正常的启动过程不该把日志块翻出来
+        assert!(!log_line_is_error("[BOOT] 图形界面已启动"));
+        assert!(!log_line_is_error("[IPC] 已连接到守护进程"));
+        assert!(!log_line_is_error("[CONF] 配置读取成功（/tmp/c.toml）：1 个代理 / 1 条规则"));
     }
 }
