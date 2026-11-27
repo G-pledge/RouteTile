@@ -1272,16 +1272,35 @@ impl Application for App {
         ]
         .align_items(iced::Alignment::Center);
 
-        let body = container(match self.tab {
-            Tab::Dashboard => self.dashboard_view(),
-            Tab::Proxies => self.proxies_view(),
-            Tab::Rules => self.rules_view(),
-            Tab::Connections => self.connections_view(),
-        })
-        .style(PanelKind::Panel)
-        .padding(p(12.0))
-        .width(Length::Fill)
-        .height(Length::Fill);
+        // 有表单在编辑时，正文整块换成「遮罩 + 弹窗」，背后的列表不再渲染，
+        // 就不会出现点了列表却改到表单的情况
+        let body: El = if let Some(form) = &self.proxy_form {
+            self.modal(proxy_form_view(form, self.dev(DEV_TEXT)))
+        } else if let Some(form) = &self.rule_form {
+            let proxies = self
+                .config
+                .as_ref()
+                .map(|c| c.proxies.as_slice())
+                .unwrap_or(&[]);
+            self.modal(rule_form_view(
+                form,
+                proxies,
+                &self.process_names,
+                self.dev(DEV_TEXT),
+            ))
+        } else {
+            container(match self.tab {
+                Tab::Dashboard => self.dashboard_view(),
+                Tab::Proxies => self.proxies_view(),
+                Tab::Rules => self.rules_view(),
+                Tab::Connections => self.connections_view(),
+            })
+            .style(PanelKind::Panel)
+            .padding(p(12.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        };
 
         let footer = container(
             row![
@@ -1341,6 +1360,25 @@ impl App {
     /// 设备像素 → 逻辑像素。
     fn dev(&self, n: f32) -> f32 {
         n / self.scale
+    }
+
+    /// 把表单包成弹窗：背后一层遮罩，中间一个带投影的对话框。
+    fn modal(&self, card: El<'static>) -> El<'_> {
+        let size = self.dev(DEV_TEXT);
+
+        container(
+            container(scrollable(card).height(Length::Shrink))
+                .style(PanelKind::Modal)
+                .padding(size * 0.8)
+                .width(Length::Fixed(self.dev(900.0)))
+                .max_height(self.dev(680.0)),
+        )
+        .style(PanelKind::Backdrop)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x()
+        .center_y()
+        .into()
     }
 
     fn log(&mut self, level: &str, message: &str) {
@@ -1582,11 +1620,6 @@ impl App {
             Space::with_height(Length::Fixed(gap)),
         ];
 
-        if let Some(form) = &self.proxy_form {
-            list = list.push(proxy_form_view(form, size));
-            list = list.push(Space::with_height(Length::Fixed(gap)));
-        }
-
         if config.proxies.is_empty() {
             list = list.push(
                 container(
@@ -1677,11 +1710,6 @@ impl App {
             .align_items(iced::Alignment::Center),
             Space::with_height(Length::Fixed(gap)),
         ];
-
-        if let Some(form) = &self.rule_form {
-            list = list.push(rule_form_view(form, &config.proxies, &self.process_names, size));
-            list = list.push(Space::with_height(Length::Fixed(gap)));
-        }
 
         if config.rules.is_empty() {
             list = list.push(

@@ -119,6 +119,10 @@ pub enum PanelKind {
     Status,
     /// 强调面板：金色框
     Accent,
+    /// 弹窗：面板底 + 金色框 + 投影，压在其它内容之上
+    Modal,
+    /// 弹窗背后的遮罩
+    Backdrop,
 }
 
 /// 文字种类。
@@ -282,6 +286,24 @@ impl container::StyleSheet for Pixel {
                 text_color: Some(pal::TEXT),
                 background: Some(Background::Color(pal::PANEL)),
                 border: self.border(pal::GOLD),
+                shadow: Shadow::default(),
+            },
+            PanelKind::Modal => container::Appearance {
+                text_color: Some(pal::TEXT),
+                background: Some(Background::Color(pal::PANEL)),
+                // 边框留给表单自己画，这里再加一圈就成了双线框
+                border: Border::default(),
+                // 像素风投影：硬边、不模糊，往右下错开一档
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                    offset: Vector::new(0.0, self.dev(6.0)),
+                    blur_radius: 0.0,
+                },
+            },
+            PanelKind::Backdrop => container::Appearance {
+                text_color: Some(pal::MUTED),
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.72))),
+                border: Border::default(),
                 shadow: Shadow::default(),
             },
         }
