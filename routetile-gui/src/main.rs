@@ -1909,10 +1909,12 @@ fn tab_button(tab: Tab, current: Tab, size: f32) -> El<'static> {
         ButtonKind::TabInactive
     };
 
+    // 只有当前页签带 ▶。不要为了「宽度一致」而给其它页签加占位：
+    // 按钮宽度是跟着内容撑开的，前面多一个东西就会把文字整体推右。
     let label = if active {
         format!("▶ {}", tab.label())
     } else {
-        format!("  {}", tab.label())
+        tab.label().to_string()
     };
 
     button(text(label).size(size))
