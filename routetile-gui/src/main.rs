@@ -91,7 +91,7 @@ enum Message {
     RuleFormRowRemoved(usize),
     RuleFormSubmit,
     RuleFormCancel,
-    DefaultActionCycled,
+    DefaultActionSet(ActionKind, usize),
 
     // 写盘结果
     SaveDone(Result<String, String>),
@@ -989,11 +989,25 @@ impl Application for App {
             Message::RuleFormCancel => {
                 self.rule_form = None;
             }
-            Message::DefaultActionCycled => {
+            Message::DefaultActionSet(kind, index) => {
                 let Some(config) = self.config.as_mut() else {
                     return Command::none();
                 };
-                let next = next_default_action(&config.default_action, &config.proxies);
+
+                let next = match kind {
+                    ActionKind::Direct => ProxyAction::Direct,
+                    ActionKind::Reject => ProxyAction::Reject,
+                    ActionKind::Proxy => match config.proxies.get(index) {
+                        Some(proxy) => proxy_action_of(proxy),
+                        None => return Command::none(),
+                    },
+                };
+
+                // 点的就是当前这个，不用写盘也不用记日志
+                if config.default_action == next {
+                    return Command::none();
+                }
+
                 config.default_action = next;
                 let description = describe_proxy_action(&config.default_action);
                 self.log("CONF", &format!("默认动作改成 {}", description));
@@ -2026,27 +2040,84 @@ impl App {
             );
         }
 
-        // 兜底行排在最下面、编号接着往下排：顺序和「都不命中时」一眼就懂，不用写字解释
+        // 兜底行排在最下面、编号接着往下排：顺序和「都不命中时」一眼就懂，不用写字解释。
+        //
+        // 动作全都摆出来、选中的高亮。以前是点一下换一个，代理一多就得数着点几下，
+        // 而且两个代理地址一样时显示的文字也一样，看着像根本没动。
         list = list.push(Space::with_height(Length::Fixed(self.dev(6.0))));
+
+        let mut fallback = column![
+            row![
+                text(format!("{:02}", total + 1)).size(size).style(TextKind::Muted),
+                Space::with_width(Length::Fixed(self.dev(10.0))),
+                text("其它".to_string()).size(size).style(TextKind::Gold),
+                Space::with_width(Length::Fixed(self.dev(10.0))),
+                {
+                    let mut chips = row![].align_items(iced::Alignment::Center);
+                    for (position, kind) in [ActionKind::Direct, ActionKind::Reject]
+                        .iter()
+                        .enumerate()
+                    {
+                        if position > 0 {
+                            chips = chips.push(Space::with_width(Length::Fixed(size * 0.3)));
+                        }
+                        let selected = matches!(
+                            (kind, &config.default_action),
+                            (ActionKind::Direct, ProxyAction::Direct)
+                                | (ActionKind::Reject, ProxyAction::Reject)
+                        );
+                        chips = chips.push(pixel_button(
+                            kind.label(),
+                            if selected { ButtonKind::Primary } else { ButtonKind::Secondary },
+                            Some(Message::DefaultActionSet(*kind, 0)),
+                            size,
+                        ));
+                    }
+                    chips
+                },
+            ]
+            .align_items(iced::Alignment::Center),
+        ];
+
+        // 代理排在下面，每行四个，名字带出来——两个地址一样的代理也分得清
+        let selected_proxy = selected_proxy_index(&config.default_action, &config.proxies);
+
+        for chunk in config.proxies.chunks(4).map(|c| c.to_vec()).collect::<Vec<_>>() {
+            let mut chips = row![
+                Space::with_width(Length::Fixed(self.dev(92.0))),
+            ]
+            .align_items(iced::Alignment::Center);
+
+            for (position, proxy) in chunk.iter().enumerate() {
+                if position > 0 {
+                    chips = chips.push(Space::with_width(Length::Fixed(size * 0.3)));
+                }
+
+                let index = config
+                    .proxies
+                    .iter()
+                    .position(|p| p.name == proxy.name)
+                    .unwrap_or(0);
+                let selected = selected_proxy == Some(index);
+
+                chips = chips.push(pixel_button(
+                    proxy.name.clone(),
+                    if selected { ButtonKind::Primary } else { ButtonKind::Secondary },
+                    Some(Message::DefaultActionSet(ActionKind::Proxy, index)),
+                    size,
+                ));
+            }
+
+            fallback = fallback.push(chips);
+        }
+
+        fallback = fallback.spacing(size * 0.3);
+
         list = list.push(
-            container(
-                row![
-                    text(format!("{:02}", total + 1)).size(size).style(TextKind::Muted),
-                    Space::with_width(Length::Fixed(self.dev(10.0))),
-                    text("其它".to_string()).size(size).style(TextKind::Gold),
-                    Space::with_width(Length::Fixed(self.dev(10.0))),
-                    pixel_button(
-                        describe_proxy_action(&config.default_action),
-                        ButtonKind::Secondary,
-                        Some(Message::DefaultActionCycled),
-                        size
-                    ),
-                ]
-                .align_items(iced::Alignment::Center),
-            )
-            .style(PanelKind::Inset)
-            .padding(self.dev(8.0))
-            .width(Length::Fill),
+            container(fallback)
+                .style(PanelKind::Inset)
+                .padding(self.dev(8.0))
+                .width(Length::Fill),
         );
 
         scrollable(list).height(Length::Fill).into()
@@ -2550,30 +2621,27 @@ fn rule_form_view(
         .into()
 }
 
-/// 默认动作循环：直连 → 拒绝 → 各代理 → 直连。
-fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAction {
-    let make = |proxy: &NamedProxy| {
-        ProxyAction::Proxy(ProxyTarget {
-            addr: proxy.addr,
-            proxy_type: proxy.proxy_type,
-            auth: proxy.auth.clone(),
-        })
+/// 把一个代理服务器变成「经它转发」这个动作。
+fn proxy_action_of(proxy: &NamedProxy) -> ProxyAction {
+    ProxyAction::Proxy(ProxyTarget {
+        addr: proxy.addr,
+        proxy_type: proxy.proxy_type,
+        auth: proxy.auth.clone(),
+    })
+}
+
+/// 默认动作落在第几个代理上。
+///
+/// 配置里只存地址和类型、不存名字，两个地址一样的代理都会匹配；
+/// 这种情况下取最靠前的那个，界面上只高亮它一个（不然两个都亮着，看着像坏了）。
+fn selected_proxy_index(action: &ProxyAction, proxies: &[NamedProxy]) -> Option<usize> {
+    let ProxyAction::Proxy(target) = action else {
+        return None;
     };
 
-    match current {
-        ProxyAction::Direct => ProxyAction::Reject,
-        ProxyAction::Reject => proxies.first().map(make).unwrap_or(ProxyAction::Direct),
-        ProxyAction::Proxy(target) => {
-            let position = proxies
-                .iter()
-                .position(|p| p.addr == target.addr && p.proxy_type == target.proxy_type);
-
-            match position {
-                Some(idx) if idx + 1 < proxies.len() => make(&proxies[idx + 1]),
-                _ => ProxyAction::Direct,
-            }
-        }
-    }
+    proxies
+        .iter()
+        .position(|p| p.addr == target.addr && p.proxy_type == target.proxy_type)
 }
 
 /// 日志行怎么上色：出错红、IPC 青、配置金，其它灰。
@@ -3373,24 +3441,33 @@ mod tests {
     }
 
     #[test]
-    fn 默认动作能循环一圈回到直连() {
-        let proxies = vec![
-            proxy("a", "127.0.0.1:7897", ProxyKind::Http),
-            proxy("b", "127.0.0.1:1080", ProxyKind::Socks5),
-        ];
+    fn 默认动作能认出落在哪个代理上() {
+        let a = proxy("a", "127.0.0.1:7897", ProxyKind::Http);
+        let b = proxy("b", "127.0.0.1:1080", ProxyKind::Socks5);
+        let list = vec![a.clone(), b.clone()];
 
-        let mut action = ProxyAction::Direct;
-        action = next_default_action(&action, &proxies);
-        assert_eq!(action, ProxyAction::Reject);
+        // 选了「走代理 a」，只有 0 号高亮
+        let action = proxy_action_of(&a);
+        assert_eq!(selected_proxy_index(&action, &list), Some(0));
 
-        action = next_default_action(&action, &proxies);
-        assert!(matches!(&action, ProxyAction::Proxy(t) if t.addr.port() == 7897));
+        // 选 b 就轮到 1 号
+        assert_eq!(selected_proxy_index(&proxy_action_of(&b), &list), Some(1));
 
-        action = next_default_action(&action, &proxies);
-        assert!(matches!(&action, ProxyAction::Proxy(t) if t.addr.port() == 1080));
+        // 直连 / 拒绝时哪个代理都不亮
+        assert_eq!(selected_proxy_index(&ProxyAction::Direct, &list), None);
+        assert_eq!(selected_proxy_index(&ProxyAction::Reject, &list), None);
 
-        action = next_default_action(&action, &proxies);
-        assert_eq!(action, ProxyAction::Direct);
+        // 两个地址一样的代理：只算最靠前那个，不会两个一起亮
+        let same = proxy("same", "127.0.0.1:7897", ProxyKind::Http);
+        let dup = vec![a.clone(), same];
+        assert_eq!(selected_proxy_index(&proxy_action_of(&a), &dup), Some(0));
+
+        // 动作里带着地址、类型和认证，守护进程照着连
+        assert_eq!(action, ProxyAction::Proxy(ProxyTarget {
+            addr: "127.0.0.1:7897".parse().unwrap(),
+            proxy_type: ProxyType::Http,
+            auth: None,
+        }));
     }
 
     #[test]
