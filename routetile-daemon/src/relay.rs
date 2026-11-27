@@ -13,7 +13,7 @@ use crate::stats::{Recent, SharedStats};
 use anyhow::Result;
 use routetile_core::types::ConnectionInfo;
 use routetile_core::config::InterceptScope;
-use routetile_core::{ConnectionRecord, Protocol, ProxyAction, RuleEngine};
+use routetile_core::{ConnectionRecord, ConnectionStatus, Protocol, ProxyAction, RuleEngine};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -21,6 +21,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
+
+/// 包含连接代理及代理握手，避免无响应的上游一直挂在「连接中」。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 中继主体。
 pub struct Relay {
@@ -181,23 +184,26 @@ impl Relay {
         };
 
         let action_text = describe(&rule_match.action);
-        self.recent.push(ConnectionRecord {
+        let record_id = self.recent.push(ConnectionRecord {
             info: conn.clone(),
             rule_name: rule_match.rule_name.clone(),
             action: action_text.clone(),
             time: crate::stats::now_hms(),
+            status: if matches!(rule_match.action, ProxyAction::Reject) {
+                ConnectionStatus::Rejected
+            } else {
+                ConnectionStatus::Connecting
+            },
+            error: None,
         });
 
-        match &rule_match.action {
+        let upstream = match &rule_match.action {
             ProxyAction::Direct => {
                 self.stats.record_processed();
                 self.stats.record_direct();
                 info!("直连 {}:{}", dest.host(), dest.port());
 
-                match proxy_handler::connect_direct(orig).await {
-                    Ok(upstream) => self.splice(client, upstream).await,
-                    Err(e) => warn!("直连 {}:{} 失败: {:#}", dest.host(), dest.port(), e),
-                }
+                tokio::time::timeout(CONNECT_TIMEOUT, proxy_handler::connect_direct(orig)).await
             }
             ProxyAction::Proxy(target) => {
                 self.stats.record_processed();
@@ -210,26 +216,49 @@ impl Relay {
                     dest.port()
                 );
 
-                match proxy_handler::open_via(target, &dest).await {
-                    Ok(upstream) => self.splice(client, upstream).await,
-                    Err(e) => warn!("通过代理转发 {}:{} 失败: {:#}", dest.host(), dest.port(), e),
-                }
+                tokio::time::timeout(CONNECT_TIMEOUT, proxy_handler::open_via(target, &dest)).await
             }
             ProxyAction::Reject => {
                 self.stats.record_processed();
                 self.stats.record_rejected();
                 info!("拒绝 {}:{}（动作 {}）", dest.host(), dest.port(), action_text);
-                // 直接 drop，客户端会看到连接被关闭
+                // 直接 drop，客户端会看到连接被关闭。
+                return Ok(());
+            }
+        };
+
+        let upstream = upstream.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!("建立连接超时（{} 秒）", CONNECT_TIMEOUT.as_secs()))
+        });
+        match upstream {
+            Ok(upstream) => {
+                self.recent.update(record_id, ConnectionStatus::Connected, None);
+                self.splice(client, upstream, record_id).await;
+            }
+            Err(error) => {
+                let reason = format!("{:#}", error);
+                warn!("{} {}:{} 失败: {}", action_text, dest.host(), dest.port(), reason);
+                self.recent.update(record_id, ConnectionStatus::Failed, Some(reason));
             }
         }
 
         Ok(())
     }
 
-    async fn splice(&self, mut client: TcpStream, mut upstream: TcpStream) {
+    async fn splice(&self, mut client: TcpStream, mut upstream: TcpStream, record_id: u64) {
         match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-            Ok((c2s, s2c)) => debug!("连接结束：上行 {} 字节，下行 {} 字节", c2s, s2c),
-            Err(e) => debug!("转发中断: {:?}", e),
+            Ok((c2s, s2c)) => {
+                debug!("连接结束：上行 {} 字节，下行 {} 字节", c2s, s2c);
+                self.recent.update(record_id, ConnectionStatus::Closed, None);
+            }
+            Err(error) => {
+                debug!("转发中断: {:?}", error);
+                self.recent.update(
+                    record_id,
+                    ConnectionStatus::Failed,
+                    Some(format!("传输中断：{}", error)),
+                );
+            }
         }
     }
 }
@@ -345,27 +374,39 @@ mod tests {
         stats: SharedStats,
         orig: SocketAddr,
     ) -> TcpStream {
-        let relay = Arc::new(Relay::new(
+        client_through_relay_recorded(engine, stats, Recent::shared(), orig).await.0
+    }
+
+    async fn client_through_relay_recorded(
+        engine: RuleEngine,
+        stats: SharedStats,
+        recent: Arc<Recent>,
+        orig: SocketAddr,
+    ) -> (TcpStream, tokio::task::JoinHandle<Result<()>>) {
+        let relay = Relay::new(
             Arc::new(RwLock::new(engine)),
-            Arc::clone(&stats),
-            Recent::shared(),
+            stats,
+            recent,
             0,
             Duration::from_millis(30),
             PathBuf::from("/sys/fs/cgroup/routetile"),
             routetile_core::config::InterceptScope::Cgroup,
-        ));
+        );
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let relay_addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(relay_addr).await.unwrap();
-        let (relay_side, peer) = listener.accept().await.unwrap();
+        let (relay_side, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(async move { relay.handle_orig(relay_side, orig).await });
 
-        tokio::spawn(async move {
-            let _ = peer;
-            let _ = relay.handle_orig(relay_side, orig).await;
-        });
+        (client, task)
+    }
 
-        client
+    async fn finish_relay(task: tokio::task::JoinHandle<Result<()>>) {
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await.expect("中继没有结束")
+            .expect("中继任务异常退出")
+            .expect("中继处理失败");
     }
 
     async fn roundtrip(mut client: TcpStream) -> Vec<u8> {
@@ -390,6 +431,185 @@ mod tests {
         assert_eq!(roundtrip(client).await, b"ping-pong");
         assert_eq!(stats.snapshot().direct, 1);
         assert_eq!(stats.snapshot().proxied, 0);
+    }
+
+    #[tokio::test]
+    async fn 直连记录从已连接变成已结束() {
+        let target = echo_server().await;
+        let recent = Recent::shared();
+        let (mut client, task) = client_through_relay_recorded(
+            RuleEngine::new(base_config()),
+            crate::stats::Stats::shared(),
+            Arc::clone(&recent),
+            target,
+        ).await;
+
+        client.write_all(b"ping").await.unwrap();
+        let mut response = [0; 4];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut response))
+            .await.unwrap().unwrap();
+        assert_eq!(&response, b"ping");
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, ConnectionStatus::Connected);
+        assert_eq!(records[0].error, None);
+
+        client.shutdown().await.unwrap();
+        drop(client);
+        finish_relay(task).await;
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1, "更新状态不能重复添加记录");
+        assert_eq!(records[0].status, ConnectionStatus::Closed);
+        assert_eq!(records[0].error, None);
+    }
+
+    #[tokio::test]
+    async fn 目标端口没监听时记录失败原因() {
+        // 占着端口但不监听，避免别的并行测试抢到端口。
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let target = reserved.local_addr().unwrap();
+        let recent = Recent::shared();
+        let (_client, task) = client_through_relay_recorded(
+            RuleEngine::new(base_config()),
+            crate::stats::Stats::shared(),
+            Arc::clone(&recent),
+            target,
+        ).await;
+
+        finish_relay(task).await;
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, ConnectionStatus::Failed);
+        let reason = records[0].error.as_deref().expect("必须保留失败原因");
+        assert!(reason.contains("直连失败"), "{}", reason);
+        assert!(reason.contains("111"), "应该包含连接被拒绝的系统错误：{}", reason);
+    }
+
+    #[tokio::test]
+    async fn 代理握手过程中显示连接中失败后保留原因() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (deny_tx, deny_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            ready_tx.send(()).unwrap();
+            deny_rx.await.unwrap();
+            stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await.unwrap();
+        });
+        let mut config = base_config();
+        config.default_action = ProxyAction::Proxy(routetile_core::ProxyTarget {
+            addr: proxy_addr,
+            proxy_type: ProxyType::Http,
+            auth: None,
+        });
+        let recent = Recent::shared();
+        let (_client, task) = client_through_relay_recorded(
+            RuleEngine::new(config),
+            crate::stats::Stats::shared(),
+            Arc::clone(&recent),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        ).await;
+
+        tokio::time::timeout(Duration::from_secs(3), ready_rx).await.unwrap().unwrap();
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, ConnectionStatus::Connecting);
+        assert_eq!(records[0].error, None);
+
+        deny_tx.send(()).unwrap();
+        finish_relay(task).await;
+        server.await.unwrap();
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, ConnectionStatus::Failed);
+        assert!(records[0].error.as_deref().unwrap().contains("407"));
+    }
+
+    #[tokio::test]
+    async fn 代理一直不响应时会超时失败() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 1024];
+            // 接收请求但一直不回复，直到中继超时关闭它。
+            while stream.read(&mut buffer).await.unwrap() != 0 {}
+        });
+        let mut config = base_config();
+        config.default_action = ProxyAction::Proxy(routetile_core::ProxyTarget {
+            addr: proxy_addr,
+            proxy_type: ProxyType::Http,
+            auth: None,
+        });
+        let recent = Recent::shared();
+        let (_client, task) = client_through_relay_recorded(
+            RuleEngine::new(config),
+            crate::stats::Stats::shared(),
+            Arc::clone(&recent),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        ).await;
+
+        tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(3), task)
+            .await.expect("超过建连时限仍没有返回")
+            .expect("中继任务异常退出")
+            .expect("中继处理失败");
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, ConnectionStatus::Failed);
+        assert!(records[0].error.as_deref().unwrap().contains("超时"));
+    }
+
+    #[tokio::test]
+    async fn 传输被重置时不能显示正常结束() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let (reset_tx, reset_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            reset_rx.await.unwrap();
+            let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+            let result = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER,
+                    &linger as *const libc::linger as *const libc::c_void,
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0);
+            // SO_LINGER=0 让上游用重置报文结束，而不是正常关闭。
+        });
+        let recent = Recent::shared();
+        let (mut client, task) = client_through_relay_recorded(
+            RuleEngine::new(base_config()),
+            crate::stats::Stats::shared(),
+            Arc::clone(&recent),
+            target,
+        ).await;
+        client.write_all(b"ping").await.unwrap();
+        let mut response = [0; 4];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut response))
+            .await.unwrap().unwrap();
+        assert_eq!(recent.snapshot()[0].status, ConnectionStatus::Connected);
+
+        reset_tx.send(()).unwrap();
+        finish_relay(task).await;
+        server.await.unwrap();
+        let records = recent.snapshot();
+        assert_eq!(records[0].status, ConnectionStatus::Failed);
+        assert!(records[0].error.as_deref().unwrap().contains("传输中断"));
     }
 
     /// 连接记录里必须带着「发起它的程序」和「时间」。
@@ -464,8 +684,10 @@ mod tests {
         let mut config = base_config();
         config.default_action = ProxyAction::Reject;
 
-        let mut client = client_through_relay(RuleEngine::new(config), Arc::clone(&stats), target)
-            .await;
+        let recent = Recent::shared();
+        let (mut client, task) = client_through_relay_recorded(
+            RuleEngine::new(config), Arc::clone(&stats), Arc::clone(&recent), target,
+        ).await;
 
         client.write_all(b"ping-pong").await.unwrap();
         let mut buf = vec![0u8; 9];
@@ -475,7 +697,12 @@ mod tests {
             Ok(0) | Err(_) => {}
             Ok(n) => panic!("被拒绝的连接居然回了 {} 字节", n),
         }
+        finish_relay(task).await;
         assert_eq!(stats.snapshot().rejected, 1);
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, ConnectionStatus::Rejected);
+        assert_eq!(records[0].error, None, "按规则拒绝不是建连失败");
     }
 
     /// 假的 SOCKS5 服务器：握手后回显，并记录客户端请求的目标。
@@ -576,9 +803,17 @@ mod tests {
             },
         });
 
-        let client = client_through_relay(RuleEngine::new(config), Arc::clone(&stats), target).await;
+        let recent = Recent::shared();
+        let (client, task) = client_through_relay_recorded(
+            RuleEngine::new(config), Arc::clone(&stats), Arc::clone(&recent), target,
+        ).await;
 
         assert_eq!(roundtrip(client).await, b"ping-pong");
+        finish_relay(task).await;
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, ConnectionStatus::Closed);
+        assert_eq!(records[0].error, None);
         assert_eq!(stats.snapshot().proxied, 1);
         assert_eq!(seen.load(Ordering::Relaxed), 1, "假代理没被连上");
 

@@ -87,7 +87,21 @@ pub enum MatchPattern {
     HostGlob(String),
 }
 
-/// 一条已经处理过的连接记录（给图形界面展示用）。
+/// 连接当前处于哪个阶段；只反映传输连接，不判断网页或应用请求是否成功。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    /// 旧版守护进程没有提供状态。
+    #[default]
+    Unknown,
+    Connecting,
+    Connected,
+    Closed,
+    Failed,
+    Rejected,
+}
+
+/// 一条连接记录（给图形界面展示，并随连接进展更新）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionRecord {
     /// 连接本身的信息
@@ -100,4 +114,51 @@ pub struct ConnectionRecord {
     /// 老版本守护进程不填这个字段，所以给了默认值，界面显示 `--:--:--`。
     #[serde(default)]
     pub time: String,
+    /// 当前连接状态；旧版记录缺少这个字段时不推测成功或失败。
+    #[serde(default)]
+    pub status: ConnectionStatus,
+    /// 建连或传输失败的具体原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn old_record() -> serde_json::Value {
+        serde_json::json!({
+            "info": {
+                "destination": "example.test",
+                "port": 443,
+                "pid": 7,
+                "protocol": "Tcp"
+            },
+            "rule_name": null,
+            "action": "代理 Socks5"
+        })
+    }
+
+    #[test]
+    fn 旧连接记录不会被当成成功() {
+        let record: ConnectionRecord = serde_json::from_value(old_record()).unwrap();
+        assert_eq!(record.status, ConnectionStatus::Unknown);
+        assert_eq!(record.error, None);
+        assert!(record.time.is_empty());
+    }
+
+    #[test]
+    fn 失败状态和原因能完整传给界面() {
+        let mut record: ConnectionRecord = serde_json::from_value(old_record()).unwrap();
+        record.time = "12:34:56".into();
+        record.status = ConnectionStatus::Failed;
+        record.error = Some("SOCKS5 认证被拒绝".into());
+
+        let message = serde_json::to_value(&record).unwrap();
+        assert_eq!(message["status"], "failed");
+        let restored: ConnectionRecord = serde_json::from_value(message).unwrap();
+        assert_eq!(restored.status, ConnectionStatus::Failed);
+        assert_eq!(restored.error.as_deref(), Some("SOCKS5 认证被拒绝"));
+        assert_eq!(restored.time, "12:34:56");
+    }
 }

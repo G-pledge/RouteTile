@@ -88,8 +88,9 @@ impl Stats {
 }
 /// 最近处理过的连接（环形缓冲，给图形界面看）。
 pub struct Recent {
-    inner: std::sync::Mutex<std::collections::VecDeque<routetile_core::ConnectionRecord>>,
+    inner: std::sync::Mutex<std::collections::VecDeque<(u64, routetile_core::ConnectionRecord)>>,
     capacity: usize,
+    next_id: AtomicU64,
 }
 
 impl Recent {
@@ -97,22 +98,43 @@ impl Recent {
         std::sync::Arc::new(Self {
             inner: std::sync::Mutex::new(std::collections::VecDeque::new()),
             capacity: 200,
+            next_id: AtomicU64::new(1),
         })
     }
 
-    pub fn push(&self, record: routetile_core::ConnectionRecord) {
+    /// 返回独立编号，避免同一秒发往相同目标的连接互相改错状态。
+    pub fn push(&self, record: routetile_core::ConnectionRecord) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut queue) = self.inner.lock() {
             if queue.len() >= self.capacity {
                 queue.pop_front();
             }
-            queue.push_back(record);
+            queue.push_back((id, record));
         }
+        id
+    }
+
+    pub fn update(
+        &self,
+        id: u64,
+        status: routetile_core::ConnectionStatus,
+        error: Option<String>,
+    ) -> bool {
+        if let Ok(mut queue) = self.inner.lock() {
+            if let Some((_, record)) = queue.iter_mut().find(|(entry_id, _)| *entry_id == id) {
+                record.status = status;
+                record.error = error;
+                return true;
+            }
+        }
+        // 旧记录可能已经被挤出缓冲区，不能误改后来占据这个位置的记录。
+        false
     }
 
     pub fn snapshot(&self) -> Vec<routetile_core::ConnectionRecord> {
         self.inner
             .lock()
-            .map(|queue| queue.iter().cloned().collect())
+            .map(|queue| queue.iter().map(|(_, record)| record.clone()).collect())
             .unwrap_or_default()
     }
 }
@@ -120,6 +142,58 @@ impl Recent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connection() -> routetile_core::ConnectionRecord {
+        routetile_core::ConnectionRecord {
+            info: routetile_core::ConnectionInfo {
+                destination: "example.test".into(),
+                port: 443,
+                pid: 1,
+                process: None,
+                exe: None,
+                protocol: routetile_core::Protocol::Tcp,
+            },
+            rule_name: None,
+            action: "直连".into(),
+            time: "12:34:56".into(),
+            status: routetile_core::ConnectionStatus::Connecting,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn 同时连同一目标也各自更新状态() {
+        use routetile_core::ConnectionStatus;
+
+        let recent = Recent::shared();
+        let first = recent.push(connection());
+        let second = recent.push(connection());
+        assert_ne!(first, second);
+        assert!(recent.update(second, ConnectionStatus::Failed, Some("连接被拒绝".into())));
+        assert!(recent.update(first, ConnectionStatus::Connected, None));
+
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].status, ConnectionStatus::Connected);
+        assert_eq!(records[0].error, None);
+        assert_eq!(records[1].status, ConnectionStatus::Failed);
+        assert_eq!(records[1].error.as_deref(), Some("连接被拒绝"));
+    }
+
+    #[test]
+    fn 旧记录被挤出后不会改到新连接() {
+        use routetile_core::ConnectionStatus;
+
+        let recent = Recent::shared();
+        let old = recent.push(connection());
+        for _ in 0..recent.capacity {
+            recent.push(connection());
+        }
+        assert!(!recent.update(old, ConnectionStatus::Failed, Some("旧连接出错".into())));
+        let records = recent.snapshot();
+        assert_eq!(records.len(), recent.capacity);
+        assert!(records.iter().all(|record| record.status == ConnectionStatus::Connecting));
+    }
 
     #[test]
     fn 时间格式是时分秒() {

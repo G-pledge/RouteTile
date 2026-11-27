@@ -11,7 +11,7 @@ use iced::{
 };
 use routetile_core::config::{InterceptScope, NamedProxy, Rule, RuleAction};
 use routetile_core::types::{
-    ConnectionRecord, MatchPattern, ProxyAction, ProxyAuth, ProxyTarget, ProxyType,
+    ConnectionRecord, ConnectionStatus, MatchPattern, ProxyAction, ProxyAuth, ProxyTarget, ProxyType,
 };
 use routetile_core::Config;
 use std::net::SocketAddr;
@@ -1323,11 +1323,14 @@ impl Application for App {
             }
             Message::ConnectionsUpdate(result) => {
                 if let Ok(conns) = result {
-                    // 老版本守护进程不带时间字段，界面上会全是横线，
-                    // 与其让人盯着横线猜，不如说一句「重启一下」
-                    if !self.stale_daemon_noted && conns.iter().any(|c| c.time.is_empty()) {
+                    // 旧守护进程缺少字段时保留未知状态，并提示重启加载新版本。
+                    if !self.stale_daemon_noted
+                        && conns.iter().any(|c| {
+                            c.time.is_empty() || c.status == ConnectionStatus::Unknown
+                        })
+                    {
                         self.stale_daemon_noted = true;
-                        self.log("WM", "守护进程还是旧版本：连接记录里没有时间，重启一次就正常");
+                        self.log("WM", "守护进程还是旧版本：连接记录缺少时间或状态，停止后重新启动服务");
                     }
                     self.connections = conns;
                 }
@@ -1781,14 +1784,15 @@ impl App {
         .into()
     }
 
-    /// 仪表盘下半块：实时连接，显示时间、目标、程序、命中规则和动作。
+    /// 仪表盘下半块：实时连接，显示路由选择及实际连接状态。
     fn dashboard_conn_panel(&self, height: Length) -> El<'_> {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
         let time_col = p(110.0);
-        let process_col = p(180.0);
-        let rule_col = p(220.0);
-        let action_col = p(110.0);
+        let process_col = p(144.0);
+        let rule_col = p(180.0);
+        let action_col = p(72.0);
+        let status_col = p(110.0);
         let gap = p(8.0);
 
         // 表头跟下面每行共用同样的列宽；它放在滚动区外面，滚的时候不会跟着跑
@@ -1796,8 +1800,8 @@ impl App {
             container(text("时间").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(time_col)),
             Space::with_width(Length::Fixed(gap)),
-            text("目标").size(size).style(TextKind::Muted),
-            Space::with_width(Length::Fill),
+            text("目标").size(size).style(TextKind::Muted).width(Length::Fill),
+            Space::with_width(Length::Fixed(gap)),
             container(text("程序").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(process_col)),
             Space::with_width(Length::Fixed(gap)),
@@ -1806,6 +1810,9 @@ impl App {
             Space::with_width(Length::Fixed(gap)),
             container(text("动作").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(action_col)),
+            Space::with_width(Length::Fixed(gap)),
+            container(text("状态").size(size).style(TextKind::Muted))
+                .width(Length::Fixed(status_col)),
         ]
         .align_items(iced::Alignment::Center);
 
@@ -1849,13 +1856,48 @@ impl App {
                     .clone()
                     .unwrap_or_else(|| "默认".to_string());
 
+                let monitor_offline = !self.status.running
+                    && matches!(record.status, ConnectionStatus::Connecting | ConnectionStatus::Connected);
+                let current_status = if monitor_offline {
+                    ConnectionStatus::Unknown
+                } else {
+                    record.status
+                };
+                let (status_label, status_kind) = connection_status_label(current_status);
+                let status_cell: El<'_> = container(
+                    text(status_label).size(size).style(status_kind),
+                )
+                .width(Length::Fixed(status_col))
+                .into();
+                let hint = if monitor_offline {
+                    Some("守护进程已离线，无法获取连接当前状态".to_string())
+                } else {
+                    record.error.clone().or_else(|| {
+                        (record.status == ConnectionStatus::Unknown)
+                            .then(|| "守护进程未提供状态，停止后重新启动服务".to_string())
+                    })
+                };
+                let status_cell: El<'_> = match hint {
+                    Some(reason) => tooltip(
+                        status_cell,
+                        container(text(reason).size(size).style(TextKind::Inherit))
+                            .max_width(p(520.0)),
+                        tooltip::Position::Left,
+                    )
+                    .gap(p(4.0))
+                    .padding(p(8.0))
+                    .style(PanelKind::Accent)
+                    .into(),
+                    None => status_cell,
+                };
+
                 rows = rows.push(
                     row![
                         container(text(time).size(size).style(TextKind::Muted))
                             .width(Length::Fixed(time_col)),
                         Space::with_width(Length::Fixed(gap)),
-                        text(target).size(size).style(TextKind::Gold),
-                        Space::with_width(Length::Fill),
+                        text(target).size(size).style(TextKind::Gold).width(Length::Fill),
+                        Space::with_width(Length::Fixed(gap)),
                         container(
                             text(clip(&process, 8))
                                 .size(size)
@@ -1864,7 +1906,7 @@ impl App {
                         .width(Length::Fixed(process_col)),
                         Space::with_width(Length::Fixed(gap)),
                         container(
-                            text(clip(&rule, 8))
+                            text(clip(&rule, 6))
                                 .size(size)
                                 .style(TextKind::Muted)
                         )
@@ -1876,6 +1918,8 @@ impl App {
                                 .style(kind)
                         )
                         .width(Length::Fixed(action_col)),
+                        Space::with_width(Length::Fixed(gap)),
+                        status_cell,
                     ]
                     .align_items(iced::Alignment::Center),
                 );
@@ -2533,6 +2577,18 @@ fn log_line_kind(line: &str) -> TextKind {
         TextKind::Gold
     } else {
         TextKind::Muted
+    }
+}
+
+/// 成功建立连接与连接正常结束分开显示，不把网页是否可用混进来。
+fn connection_status_label(status: ConnectionStatus) -> (&'static str, TextKind) {
+    match status {
+        ConnectionStatus::Unknown => ("未知", TextKind::Muted),
+        ConnectionStatus::Connecting => ("连接中", TextKind::Gold),
+        ConnectionStatus::Connected => ("已连接", TextKind::Green),
+        ConnectionStatus::Closed => ("已结束", TextKind::Muted),
+        ConnectionStatus::Failed => ("失败", TextKind::Red),
+        ConnectionStatus::Rejected => ("已拒绝", TextKind::Red),
     }
 }
 
