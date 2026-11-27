@@ -439,7 +439,6 @@ enum Tab {
     Proxies,
     Rules,
     Connections,
-    Logs,
 }
 
 impl Tab {
@@ -449,7 +448,6 @@ impl Tab {
             Tab::Proxies => "代理",
             Tab::Rules => "规则表",
             Tab::Connections => "连接",
-            Tab::Logs => "日志",
         }
     }
 }
@@ -1269,7 +1267,6 @@ impl Application for App {
             Space::with_width(Length::Fixed(p(6.0))),
             tab_button(Tab::Connections, self.tab, p(DEV_TEXT)),
             Space::with_width(Length::Fixed(p(6.0))),
-            tab_button(Tab::Logs, self.tab, p(DEV_TEXT)),
             Space::with_width(Length::Fill),
             actions,
         ]
@@ -1280,7 +1277,6 @@ impl Application for App {
             Tab::Proxies => self.proxies_view(),
             Tab::Rules => self.rules_view(),
             Tab::Connections => self.connections_view(),
-            Tab::Logs => self.logs_view(),
         })
         .style(PanelKind::Panel)
         .padding(p(12.0))
@@ -1507,88 +1503,38 @@ impl App {
             }
         }
 
-        if let Some(config) = &self.config {
-            // 代理清单
-            if !config.proxies.is_empty() {
-                body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-
-                let mut list = column![
-                    text("代理服务器")
-                        .size(p(DEV_TEXT))
-                        .style(TextKind::Muted),
-                    Space::with_height(Length::Fixed(p(6.0))),
-                ];
-
-                for proxy in &config.proxies {
-                    list = list.push(
-                        row![
-                            text("▸").size(p(DEV_TEXT)).style(TextKind::Gold),
-                            text(format!(" {}", proxy.name))
-                                .size(p(DEV_TEXT))
-                                .style(TextKind::Inherit),
-                            Space::with_width(Length::Fixed(p(12.0))),
-                            text(format!("{:?}", proxy.proxy_type))
-                                .size(p(DEV_TEXT))
-                                .style(TextKind::Cyan),
-                            Space::with_width(Length::Fixed(p(12.0))),
-                            text(proxy.addr.to_string())
-                                .size(p(DEV_TEXT))
-                                .style(TextKind::Muted),
-                        ]
-                        .align_items(iced::Alignment::Center),
-                    );
-                }
-
-                body = body.push(
-                    container(list)
-                        .style(PanelKind::Inset)
-                        .padding(p(10.0))
-                        .width(Length::Fill),
-                );
-            }
-
-            // 汇总信息
-            body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-            body = body.push(
-                container(
-                    text(format!(
-                        "默认动作：{}",
-                        describe_proxy_action(&config.default_action)
-                    ))
-                    .size(p(DEV_TEXT))
-                    .style(TextKind::Muted),
-                )
-                .style(PanelKind::Inset)
-                .padding(p(10.0))
-                .width(Length::Fill),
-            );
-        }
+        // 代理清单和默认动作这两块以前摆在仪表盘上，其实「代理」页和「规则」页
+        // 已经有了，属于重复。仪表盘只留状态、计数和日志。
 
         // 剩下的版面给日志：它是唯一会自己动的东西，正好填这块空白
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
 
-        let mut log_panel = column![
-            text("日志").size(p(DEV_TEXT)).style(TextKind::Muted),
-        ];
-
+        let mut log_panel = column![];
         if self.logs.is_empty() {
-            log_panel = log_panel.push(text("暂无记录".to_string()).size(p(DEV_TEXT)).style(TextKind::Muted));
+            log_panel = log_panel.push(
+                text("暂无记录".to_string())
+                    .size(p(DEV_TEXT))
+                    .style(TextKind::Muted),
+            );
         } else {
-            for line in self.logs.iter().rev().take(DASHBOARD_LOG_LINES).collect::<Vec<_>>().iter().rev() {
-                log_panel = log_panel.push(
-                    text((*line).clone())
-                        .size(p(DEV_TEXT))
-                        .style(log_line_kind(line)),
-                );
+            // 最新的排最上面：新行直接出现在眼前，不用自动滚到底
+            for line in self.logs.iter().rev() {
+                log_panel = log_panel.push(text(line.clone()).size(p(DEV_TEXT)).style(log_line_kind(line)));
             }
         }
 
         body = body.push(
-            container(log_panel)
-                .style(PanelKind::Inset)
-                .padding(p(10.0))
-                .width(Length::Fill)
-                .height(Length::Fill),
+            container(
+                column![
+                    text("日志").size(p(DEV_TEXT)).style(TextKind::Muted),
+                    Space::with_height(Length::Fixed(p(6.0))),
+                    scrollable(log_panel).height(Length::Fill),
+                ],
+            )
+            .style(PanelKind::Inset)
+            .padding(p(10.0))
+            .width(Length::Fill)
+            .height(Length::Fill),
         );
 
         body.into()
@@ -1930,21 +1876,6 @@ impl App {
         scrollable(list).height(Length::Fill).into()
     }
 
-    fn logs_view(&self) -> El<'_> {
-        let p = |n: f32| self.dev(n);
-        let mut list = column![];
-
-        for line in &self.logs {
-            list = list.push(text(line).size(p(DEV_TEXT)).style(log_line_kind(line)));
-        }
-
-        container(scrollable(list).height(Length::Fill))
-            .style(PanelKind::Inset)
-            .padding(p(8.0))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
 
     fn stat_block(&self, label: &str, value: &str, kind: TextKind) -> El<'static> {
         let label = label.to_string();
@@ -2279,9 +2210,6 @@ fn next_default_action(current: &ProxyAction, proxies: &[NamedProxy]) -> ProxyAc
         }
     }
 }
-
-/// 仪表盘上留几行日志（再多也看不完，完整的去「日志」页翻）。
-const DASHBOARD_LOG_LINES: usize = 10;
 
 /// 日志行怎么上色：出错红、IPC 青、配置金，其它灰。
 fn log_line_kind(line: &str) -> TextKind {
@@ -2640,7 +2568,7 @@ fn describe_match(pattern: &MatchPattern) -> String {
     }
 }
 
-/// 初始标签页，可用 `ROUTETILE_TAB=rules|connections|logs` 指定。
+/// 初始标签页，可用 `ROUTETILE_TAB=rules|connections` 指定。
 /// 自测用：`ROUTETILE_FORM_PROXY="名字|地址|Http|用户名|密码"` 预填代理表单。
 fn prefilled_proxy_form() -> Option<ProxyForm> {
     let raw = std::env::var("ROUTETILE_FORM_PROXY").ok()?;
@@ -2723,7 +2651,6 @@ fn initial_tab() -> Tab {
         Ok("proxies") => Tab::Proxies,
         Ok("rules") => Tab::Rules,
         Ok("connections") => Tab::Connections,
-        Ok("logs") => Tab::Logs,
         _ => Tab::Dashboard,
     }
 }
