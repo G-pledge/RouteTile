@@ -583,8 +583,6 @@ struct App {
     connections: Vec<ConnectionRecord>,
     /// 全量日志弹窗开着没有
     logs_open: bool,
-    /// 最近出过事没有：出过才把日志块摆到仪表盘上
-    log_alert: bool,
     /// 已经提醒过「守护进程是旧版本」了
     stale_daemon_noted: bool,
     ipc: IpcClient,
@@ -626,7 +624,6 @@ impl Application for App {
                 connections: Vec::new(),
                 // 自测用：ROUTETILE_LOG=1 一进来就把日志弹窗打开，方便看排版
                 logs_open: std::env::var("ROUTETILE_LOG").is_ok(),
-                log_alert: false,
                 stale_daemon_noted: false,
                 ipc: IpcClient::new("/var/run/routetile.sock".to_string()),
                 socket_path: "/var/run/routetile.sock".to_string(),
@@ -1119,8 +1116,6 @@ impl Application for App {
                 }
             },
             Message::LogOpen => {
-                // 打开就等于看过了，仪表盘把日志块收回去
-                self.log_alert = false;
                 self.logs_open = true;
             }
             Message::LogClose => {
@@ -1152,8 +1147,6 @@ impl Application for App {
                             // 下面那行状态提示已经说了「在线」，这里不再重复
                             self.log("IPC", "已连接到守护进程");
                             self.notice = None;
-                            // 起来了说明上次的毛病过去了，日志块收回去
-                            self.log_alert = false;
                         }
                         if status.running {
                             self.start_pending = None;
@@ -1528,10 +1521,6 @@ impl App {
 
     fn log(&mut self, level: &str, message: &str) {
         let line = format!("[{}] {}", level, message);
-        // 出过事就把仪表盘的日志块叫出来，不用人自己盯着
-        if log_line_is_error(&line) {
-            self.log_alert = true;
-        }
         self.logs.push(line);
         if self.logs.len() > 500 {
             self.logs.remove(0);
@@ -1691,24 +1680,14 @@ impl App {
             }
         }
 
-        // 代理清单和默认动作这两块以前摆在仪表盘上，其实「代理」页和「规则」页
-        // 已经有了，属于重复。仪表盘只留状态、计数和日志。
-
-        // 日志不常驻：跑得好好的时候它就永远是启动那几行，白占地方。
-        // 出过事（有红色的行进来）才把它摆出来，和连接块按 2:3 分下半截。
+        // 代理与规则分别在自己的页面管理；仪表盘下半区始终留给实时连接。
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-        if self.log_alert {
-            body = body.push(self.dashboard_log_panel(Length::FillPortion(2)));
-            body = body.push(Space::with_height(Length::Fixed(p(8.0))));
-            body = body.push(self.dashboard_conn_panel(Length::FillPortion(3)));
-        } else {
-            body = body.push(self.dashboard_conn_panel(Length::Fill));
-        }
+        body = body.push(self.dashboard_conn_panel(Length::Fill));
 
         body.into()
     }
 
-    /// 全量日志弹窗。仪表盘平时不显示日志，想翻就来这里。
+    /// 全量日志弹窗，通过右上角日志按钮打开。
     fn log_modal_view(&self) -> El<'_> {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
@@ -1746,41 +1725,6 @@ impl App {
         ])
         .style(PanelKind::Accent)
         .padding(size * 0.8)
-        .into()
-    }
-
-    /// 仪表盘上半块：日志。最新的排最上面，新行直接出现在眼前。
-    fn dashboard_log_panel(&self, height: Length) -> El<'_> {
-        let p = |n: f32| self.dev(n);
-
-        let mut lines = column![];
-        if self.logs.is_empty() {
-            lines = lines.push(
-                text("暂无记录".to_string())
-                    .size(p(DEV_TEXT))
-                    .style(TextKind::Muted),
-            );
-        } else {
-            for line in self.logs.iter().rev() {
-                lines = lines.push(
-                    text(line.clone())
-                        .size(p(DEV_TEXT))
-                        .style(log_line_kind(line)),
-                );
-            }
-        }
-
-        container(
-            column![
-                text("日志").size(p(DEV_TEXT)).style(TextKind::Muted),
-                Space::with_height(Length::Fixed(p(6.0))),
-                scrollable(lines).height(Length::Fill),
-            ],
-        )
-        .style(PanelKind::Inset)
-        .padding(p(10.0))
-        .width(Length::Fill)
-        .height(height)
         .into()
     }
 
@@ -2563,13 +2507,8 @@ fn selected_proxy_index(action: &ProxyAction, proxies: &[NamedProxy]) -> Option<
 }
 
 /// 日志行怎么上色：出错红、IPC 青、配置金，其它灰。
-/// 这行算不算「出事」。算的话仪表盘会把日志块摆出来。
-fn log_line_is_error(line: &str) -> bool {
-    line.contains("失败") || line.contains("失去") || line.contains("拒绝")
-}
-
 fn log_line_kind(line: &str) -> TextKind {
-    if log_line_is_error(line) {
+    if line.contains("失败") || line.contains("失去") || line.contains("拒绝") {
         TextKind::Red
     } else if line.starts_with("[IPC]") {
         TextKind::Cyan
@@ -3531,16 +3470,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn 出事的那几行才算出事() {
-        // 这几行会把仪表盘的日志块叫出来
-        assert!(log_line_is_error("[IPC] 与守护进程失去联系"));
-        assert!(log_line_is_error("[WM] 自动启动失败：授权被取消"));
-        assert!(log_line_is_error("[CGRP] 放进路由组失败：权限不够"));
-
-        // 正常的启动过程不该把日志块翻出来
-        assert!(!log_line_is_error("[BOOT] 图形界面已启动"));
-        assert!(!log_line_is_error("[IPC] 已连接到守护进程"));
-        assert!(!log_line_is_error("[CONF] 配置读取成功（/tmp/c.toml）：1 个代理 / 1 条规则"));
-    }
 }
