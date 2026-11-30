@@ -1680,7 +1680,7 @@ impl App {
             }
         }
 
-        // 代理与规则分别在自己的页面管理；仪表盘下半区始终留给实时连接。
+        // 代理与规则分别在自己的页面管理；仪表盘下半区始终留给连接记录表。
         body = body.push(Space::with_height(Length::Fixed(p(8.0))));
         body = body.push(self.dashboard_conn_panel(Length::Fill));
 
@@ -1728,7 +1728,7 @@ impl App {
         .into()
     }
 
-    /// 仪表盘下半块：实时连接，显示路由选择及实际连接状态。
+    /// 仪表盘下半块：连接记录表，显示路由选择及实际连接状态。
     fn dashboard_conn_panel(&self, height: Length) -> El<'_> {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
@@ -1765,7 +1765,7 @@ impl App {
         if self.connections.is_empty() {
             rows = rows.push(
                 text(if self.status.running {
-                    "暂无连接".to_string()
+                    "暂无连接记录".to_string()
                 } else {
                     "守护进程没运行，采不到连接".to_string()
                 })
@@ -1872,7 +1872,7 @@ impl App {
 
         container(
             column![
-                text("连接").size(size).style(TextKind::Muted),
+                text("连接记录表").size(size).style(TextKind::Muted),
                 Space::with_height(Length::Fixed(p(6.0))),
                 header,
                 Space::with_height(Length::Fixed(p(4.0))),
