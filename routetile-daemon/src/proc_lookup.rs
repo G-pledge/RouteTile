@@ -1,9 +1,9 @@
 //! 找出「这条连接是谁发起的」。
 //!
-//! 被 nftables 重定向过来的连接，客户端地址是 `127.0.0.1:<原端口>`，
-//! 端口保持不变。于是查法就很直接：
+//! nftables 重定向后，中继接受连接拿到的对端是应用 socket 的本地端点；
+//! 原始目标由 `SO_ORIGINAL_DST` 单独取回。因此按完整本地和远端端点查找：
 //!
-//! 1. 从 `/proc/net/tcp` 找到本地端口对应的 socket inode
+//! 1. 从 `/proc/net/tcp*` 按本地和远端 IP、端口找到 socket inode
 //! 2. 在候选进程的 `/proc/<pid>/fd/*` 里找到谁持有这个 inode
 //!
 //! 候选进程分两种：
@@ -38,22 +38,20 @@ pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo { name, exe })
 }
 
-/// 谁在本地监听着/占着这个端口。找不到就 None。
-pub fn owner_of_local_port(port: u16, candidates: &[u32]) -> Option<u32> {
-    let inodes = inodes_on_port(port);
+/// 找出持有这条 TCP 连接的进程，按本地和远端 IP、端口匹配 socket。
+pub fn owner_of_connection(
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+    candidates: &[u32],
+) -> Option<u32> {
+    let inodes = inodes_on_connection(local, remote);
     if inodes.is_empty() {
         return None;
     }
 
     for pid in candidates {
-        if let Some(inode) = socket_inode_of_pid(*pid) {
-            if inodes.contains(&inode) {
-                return Some(*pid);
-            }
-            continue;
-        }
-
-        // 一个进程可能持有多个 socket，逐个比
+        // 一个进程可能同时持有多个 socket，必须全部检查；只看第一个 socket
+        // 会漏掉先建立了其它连接、随后又发起当前连接的程序。
         if holds_any(*pid, &inodes) {
             return Some(*pid);
         }
@@ -62,12 +60,12 @@ pub fn owner_of_local_port(port: u16, candidates: &[u32]) -> Option<u32> {
     None
 }
 
-/// 全机反查：不限定候选进程，扫所有进程的 fd 找谁拿着这个端口。
-///
-/// 「全部接管」模式下必须用这个——路由组里一个进程都没有，
-/// 只扫组里的进程会永远查不到归属，界面上就全是问号。
-pub fn owner_of_local_port_anywhere(port: u16) -> Option<u32> {
-    let inodes = inodes_on_port(port);
+/// 全机反查：不限定候选进程，扫所有进程的 fd 找谁持有这条连接。
+pub fn owner_of_connection_anywhere(
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+) -> Option<u32> {
+    let inodes = inodes_on_connection(local, remote);
     if inodes.is_empty() {
         return None;
     }
@@ -94,11 +92,23 @@ pub fn owner_of_local_port_anywhere(port: u16) -> Option<u32> {
     None
 }
 
-/// `/proc/net/tcp` 里本地端口等于 `port` 的那些 socket inode。
-fn inodes_on_port(port: u16) -> Vec<u64> {
+/// `/proc/net/tcp*` 里本地和远端 IP、端口都匹配的 socket inode。
+fn inodes_on_connection(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> Vec<u64> {
     let mut inodes = Vec::new();
 
-    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+    if local.is_ipv4() != remote.is_ipv4() {
+        return inodes;
+    }
+
+    let files: &[&str] = if remote.is_ipv4() {
+        &["/proc/net/tcp"]
+    } else if remote.is_ipv6() {
+        &["/proc/net/tcp6"]
+    } else {
+        return inodes;
+    };
+
+    for file in files {
         let Ok(text) = std::fs::read_to_string(file) else {
             continue;
         };
@@ -110,15 +120,18 @@ fn inodes_on_port(port: u16) -> Vec<u64> {
                 continue;
             }
 
-            let Some((_, port_hex)) = fields[1].split_once(':') else {
+            let Some((local_addr, local_port)) = parse_proc_endpoint(fields[1]) else {
+                continue;
+            };
+            let Some((remote_addr, remote_port)) = parse_proc_endpoint(fields[2]) else {
                 continue;
             };
 
-            let Ok(local_port) = u16::from_str_radix(port_hex, 16) else {
-                continue;
-            };
-
-            if local_port != port {
+            if local_addr != local.ip()
+                || local_port != local.port()
+                || remote_addr != remote.ip()
+                || remote_port != remote.port()
+            {
                 continue;
             }
 
@@ -133,26 +146,30 @@ fn inodes_on_port(port: u16) -> Vec<u64> {
     inodes
 }
 
-/// 某个进程第一个 socket 的 inode（够用了，大多数程序只有一个连接）。
-fn socket_inode_of_pid(pid: u32) -> Option<u64> {
-    let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-
-    for entry in entries.flatten() {
-        let Ok(target) = std::fs::read_link(entry.path()) else {
-            continue;
-        };
-
-        let text = target.to_string_lossy();
-        if let Some(inode) = text
-            .strip_prefix("socket:[")
-            .and_then(|rest| rest.strip_suffix(']'))
-            .and_then(|digits| digits.parse::<u64>().ok())
-        {
-            return Some(inode);
+/// 解析 `/proc/net/tcp*` 的地址字段。内核按本机字节序输出地址分组。
+fn parse_proc_endpoint(text: &str) -> Option<(std::net::IpAddr, u16)> {
+    let (address, port) = text.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let ip = match address.len() {
+        8 => {
+            let value = u32::from_str_radix(address, 16).ok()?;
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(value.to_le_bytes()))
         }
-    }
-
-    None
+        32 => {
+            let mut octets = [0; 16];
+            for (chunk, output) in address
+                .as_bytes()
+                .chunks_exact(8)
+                .zip(octets.chunks_exact_mut(4))
+            {
+                let chunk = std::str::from_utf8(chunk).ok()?;
+                output.copy_from_slice(&u32::from_str_radix(chunk, 16).ok()?.to_le_bytes());
+            }
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+        _ => return None,
+    };
+    Some((ip, port))
 }
 
 /// 这个进程是否持有这些 inode 中的任意一个。
@@ -208,16 +225,35 @@ mod tests {
     }
 
     #[test]
+    fn proc_tcp_ipv4_地址按内核字节序解析() {
+        assert_eq!(
+            parse_proc_endpoint("0100007F:01BB"),
+            Some(("127.0.0.1".parse().unwrap(), 443))
+        );
+    }
+
+    #[test]
+    fn proc_tcp_ipv6_地址按四字节分组解析() {
+        assert_eq!(
+            parse_proc_endpoint("00000000000000000000000001000000:01BB"),
+            Some(("::1".parse().unwrap(), 443))
+        );
+    }
+
+    #[test]
     fn 不存在的进程返回_none() {
         assert!(process_info(4294967294).is_none());
     }
 
-    /// 起一个子进程去连一个端口，再从子进程的「本地端口」反查它自己。
+    /// 子进程先建立另一个连接，再验证仍能按目标连接的完整地址反查归属。
     #[test]
     fn 能按本地端口反查出进程号() {
         use std::io::Write;
 
-        // 先在本机起一个监听，子进程连它，然后一直挂着
+        // 先起两个本地监听，子进程先连一个，再连目标；这样目标 socket
+        // 不会是它 fd 列表里的第一个 socket。
+        let first_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("监听失败");
+        let first_port = first_listener.local_addr().unwrap().port();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("监听失败");
         let port = listener.local_addr().unwrap().port();
 
@@ -225,26 +261,43 @@ mod tests {
             .arg("-c")
             .arg(format!(
                 "import socket,time,sys\n\
+                 first=socket.create_connection(('127.0.0.1',{first_port}))\n\
                  s=socket.create_connection(('127.0.0.1',{port}))\n\
-                 print(s.getsockname()[1], flush=True)\n\
+                 print(*s.getsockname(), *s.getpeername(), flush=True)\n\
                  time.sleep(5)"
             ))
             .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("起不了子进程");
 
-        let (_, _) = listener.accept().expect("没连上来");
+        let _ = first_listener.accept().expect("第一个连接没连上来");
+        let _ = listener.accept().expect("目标连接没连上来");
 
-        let mut buf = [0u8; 32];
+        let mut buf = [0u8; 64];
         let mut out = child.stdout.take().unwrap();
         let n = out.read(&mut buf).expect("读不到子进程输出");
-        let local_port: u16 = String::from_utf8_lossy(&buf[..n])
-            .trim()
+        let fields: Vec<_> = String::from_utf8_lossy(&buf[..n])
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let local: std::net::SocketAddr = format!("{}:{}", fields[0], fields[1])
             .parse()
-            .expect("解析端口失败");
+            .expect("解析本地地址失败");
+        let remote: std::net::SocketAddr = format!("{}:{}", fields[2], fields[3])
+            .parse()
+            .expect("解析目标地址失败");
 
-        let found = owner_of_local_port(local_port, &[child.id()]);
+        let found = owner_of_connection(local, remote, &[child.id()]);
         assert_eq!(found, Some(child.id()), "本地端口反查失败");
+        assert_eq!(
+            owner_of_connection(
+                local,
+                std::net::SocketAddr::from(([127, 0, 0, 1], port.wrapping_add(1))),
+                &[child.id()],
+            ),
+            None,
+            "远端地址不同的连接不能误认成同一条"
+        );
 
         let _ = child.kill();
         let _ = child.wait();
@@ -262,7 +315,7 @@ mod tests {
             .arg(format!(
                 "import socket,time\n\
                  s=socket.create_connection(('127.0.0.1',{port}))\n\
-                 print(s.getsockname()[1], flush=True)\n\
+                 print(*s.getsockname(), *s.getpeername(), flush=True)\n\
                  time.sleep(5)"
             ))
             .stdout(std::process::Stdio::piped())
@@ -271,16 +324,22 @@ mod tests {
 
         let (_, _) = listener.accept().expect("没连上来");
 
-        let mut buf = [0u8; 32];
+        let mut buf = [0u8; 64];
         let mut out = child.stdout.take().unwrap();
         let n = out.read(&mut buf).expect("读不到子进程输出");
-        let local_port: u16 = String::from_utf8_lossy(&buf[..n])
-            .trim()
+        let fields: Vec<_> = String::from_utf8_lossy(&buf[..n])
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let local: std::net::SocketAddr = format!("{}:{}", fields[0], fields[1])
             .parse()
-            .expect("解析端口失败");
+            .expect("解析本地地址失败");
+        let remote: std::net::SocketAddr = format!("{}:{}", fields[2], fields[3])
+            .parse()
+            .expect("解析目标地址失败");
 
         assert_eq!(
-            owner_of_local_port_anywhere(local_port),
+            owner_of_connection_anywhere(local, remote),
             Some(child.id()),
             "全机反查失败"
         );

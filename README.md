@@ -1,12 +1,12 @@
 # RouteTile
 
-基于 eBPF 和 cgroup 的 Linux 进程级网络代理工具，支持复杂规则和全协议拦截。
+基于 eBPF 和 cgroup 的 Linux 进程级 TCP 代理工具，可按程序、目标地址和端口匹配规则。
 
 ## 特性
 
-- **内核级拦截**：使用 eBPF 在内核网络栈拦截连接，支持静态链接程序
+- **内核连接观测**：使用 eBPF 观测连接，配合 nftables 将 TCP 流量送入本地中继
 - **细粒度规则**：按域名、IP、CIDR、端口、进程分组配置路由策略
-- **协议全覆盖**：支持 TCP/UDP，自动处理 HTTP/HTTPS/SOCKS5
+- **TCP 代理**：IPv4 TCP 连接可按规则直连、经 SOCKS5 / HTTP CONNECT 代理或拒绝；UDP 尚未实现
 - **现代架构**：daemon + CLI + GUI 分离设计，低权限 GUI，高性能 IPC
 
 ## 系统要求
@@ -33,16 +33,18 @@ routetile-daemon (root)  ←→  routetile-cli (user)
 - [x] 命令行工具
 - [x] GUI（8-bit 像素风格）
 - [x] 真正的流量转发（TCP，含 TLS SNI / HTTP Host 嗅探）
-- [ ] UDP 转发
-- [ ] 进程 PID 归属（内核钩子看得到，中继侧暂未关联）
+- [x] TCP 连接的进程归属（中继按本地和远端地址匹配进程 socket）
 
 ## 数据面怎么走
 
 ```
-进程 connect() ──▶ eBPF 钩子（观测，上报 pid/目标）
-      │
-      ▼
-nftables 重定向（按 cgroup 匹配）──▶ 本地中继 127.0.0.1:12345
+进程发起 IPv4 TCP connect() ──▶ nftables OUTPUT 重定向（按接管范围）
+                                      │
+                                      ▼
+                             本地中继 127.0.0.1:12345
+                                      ▲
+                                      │
+                               eBPF 连接观测
                                       │
                                       ├─ SO_ORIGINAL_DST 取回原始目标
                                       ├─ 嗅探 TLS SNI / HTTP Host（有域名规则时）
@@ -55,7 +57,7 @@ nftables 重定向（按 cgroup 匹配）──▶ 本地中继 127.0.0.1:12345
 只有 netfilter 的 NAT 重定向能保留原始目标，用户态再用 `SO_ORIGINAL_DST` 取回来。
 所以分工是：eBPF 负责观测和上报，nftables 负责把流量引到中继，中继负责真正转发。
 
-防回环有三道保险：中继自己的 socket 打 `SO_MARK` 标记、root 进程放行、回环地址放行。
+防回环依赖中继出站 socket 的 `SO_MARK` 标记及 nftables 的回环地址放行。当前 root 用户流量也被放行；UDP / QUIC 尚未接管。中继和 nftables 包含 IPv6 处理路径，但还没有端到端验证。
 
 ## GUI
 

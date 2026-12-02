@@ -1911,6 +1911,16 @@ impl App {
         };
 
         let mut list = column![
+            container(
+                text("应用请直接连接目标，不要启用 Clash 系统代理或应用内代理；RouteTile 接管 TCP 后再按规则转发。UDP / QUIC、root 程序和本机回环连接暂不接管。")
+                    .size(size)
+                    .style(TextKind::Muted)
+                    .width(Length::Fill),
+            )
+            .style(PanelKind::Inset)
+            .padding(self.dev(10.0))
+            .width(Length::Fill),
+            Space::with_height(Length::Fixed(gap)),
             row![
                 text("代理服务器")
                     .size(size)

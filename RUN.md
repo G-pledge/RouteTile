@@ -30,8 +30,9 @@
 sudo ./target/release/routetile-daemon --config config.toml
 ```
 
-默认只接管 `/sys/fs/cgroup/routetile` 这个专用子组（不存在会自动建），
-不会把整台机器的流量一起吞掉。要代理哪个程序，就在那个程序的终端里执行：
+默认 `intercept = "All"`，接管所有非 root 程序的 TCP 连接；回环连接会放行。
+需要限制范围时，改成 `intercept = "Cgroup"` 才只接管 `/sys/fs/cgroup/routetile`
+子组。使用这个限制模式时，要代理哪个程序，就在那个程序的终端里执行：
 
 ```bash
 echo $$ | sudo tee /sys/fs/cgroup/routetile/cgroup.procs
@@ -42,14 +43,14 @@ echo $$ | sudo tee /sys/fs/cgroup/routetile/cgroup.procs
 ./target/release/routetile-gui
 ```
 
-GUI 会自动连接到 daemon 并显示实时状态。界面上的「启动服务」也会用同一个默认
-子组去起守护进程，所以按完按钮同样要用上面那条命令把程序放进去。
+GUI 会自动连接到 daemon 并显示实时状态。界面上的「启动服务」会读取当前配置：默认
+`All` 不需要把程序放进路由组；只有使用 `Cgroup` 限制模式时，才需要用上面的命令加入程序。
 
 ## 功能说明
 
 **daemon**：后台守护进程
-- BPF 拦截 IPv4 TCP 连接
-- 规则匹配和代理转发
+- BPF 观测 IPv4 TCP 连接，nftables 将被接管的 TCP 连接重定向到本地中继
+- 规则匹配和代理转发；Clash 等本地代理作为 RouteTile 的上游出口
 - IPC 服务器（/var/run/routetile.sock）
 
 **cli**：命令行工具
@@ -68,6 +69,9 @@ GUI 会自动连接到 daemon 并显示实时状态。界面上的「启动服�
 2. 需要 Linux 5.10+ 内核
 3. cgroup v2 环境
 4. GUI 需要能访问 /var/run/routetile.sock
+5. 使用 RouteTile 接管时，应用应直接连接目标；不要同时启用 Clash 系统代理或应用内代理，否则应用会绕过 RouteTile 直接连 Clash，RouteTile 无法按原始目标和程序套用规则
+6. Clash 可继续运行并作为 RouteTile 的上游代理（例如 SOCKS5 `127.0.0.1:7897`）；RouteTile 自身发往已配置上游代理的连接会绕过重定向，避免循环
+7. UDP / QUIC 尚未接管。TCP 转发包含 IPv6 处理代码，但目前只完成 IPv4 的常规验证，IPv6 透明接管还没有做端到端验证
 
 ## 图形界面说明
 
@@ -200,8 +204,8 @@ sudo nft delete table inet routetile
 
 ### 关于「程序」条件的两个前提
 
-1. 判断「这条连接是哪个程序发起的」是这样做的：重定向后连接仍保留原来的源端口，
-   于是从 `/proc/net/tcp` 找到这个端口对应的 socket，再看哪个进程持有它。
+1. 判断「这条连接是哪个程序发起的」是这样做的：重定向后连接保留原来的本地和远端地址，
+   于是从 `/proc/net/tcp` 按完整连接地址找到 socket，再看哪个进程持有它。
    - 接管范围是 `Cgroup` 时只扫路由组里的进程，很快
    - 接管范围是 `All` 时整机都可能是发起者，只能扫所有进程的 fd
      （本机 3400 个 fd 约 3~10ms，一条连接查一次，够用）

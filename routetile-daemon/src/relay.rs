@@ -131,22 +131,26 @@ impl Relay {
             None => proxy_handler::ip_target(orig.ip(), orig.port()),
         };
 
-        // 重定向过来的连接，对端地址是 127.0.0.1:<客户端原端口>，端口没变，
-        // 所以能反查出是哪个程序发起的。
+        // 重定向过来的连接仍保留客户端原来的本地地址和端口，
+        // 所以能结合原始目标反查出是哪个程序发起的。
         //
         // 这里不再看「配置里有没有程序规则」：界面每一行都要显示程序，
         // 没配程序规则也得认出来。查法跟着接管范围走：
         // 只管路由组时只扫组里的进程，全部接管时只能扫全机。
         let owner = {
-            // 注意是 peer 不是 local：local 是中继自己的监听端口（12345），
-            // 拿它去查只会查出守护进程自己
-            let port = client.peer_addr().map(|addr| addr.port()).unwrap_or(0);
-            match self.intercept {
-                InterceptScope::Cgroup => {
+            // NAT 重定向保留原连接的本地地址和端口；只用源端口会在高并发时
+            // 把同端口、不同目标的连接误认成同一个程序。
+            let local = client.peer_addr().ok();
+            let remote = Some(orig);
+            match (self.intercept, local, remote) {
+                (InterceptScope::Cgroup, Some(local), Some(remote)) => {
                     let candidates = proc_lookup::cgroup_pids(&self.cgroup);
-                    proc_lookup::owner_of_local_port(port, &candidates)
+                    proc_lookup::owner_of_connection(local, remote, &candidates)
                 }
-                InterceptScope::All => proc_lookup::owner_of_local_port_anywhere(port),
+                (InterceptScope::All, Some(local), Some(remote)) => {
+                    proc_lookup::owner_of_connection_anywhere(local, remote)
+                }
+                _ => None,
             }
         };
 
@@ -612,10 +616,7 @@ mod tests {
         assert!(records[0].error.as_deref().unwrap().contains("传输中断"));
     }
 
-    /// 连接记录里必须带着「发起它的程序」和「时间」。
-    ///
-    /// 用一个真实的外部进程去连，才分得清「查对了」和「查成自己」：
-    /// 如果拿中继自己的端口去反查（写成 local_addr），查到的是本进程。
+    /// 真实子进程连接到本地监听地址，验证连接记录能反查到正确程序。
     #[tokio::test]
     async fn 连接记录带着程序名和时间() {
         let recent = Recent::shared();
@@ -645,14 +646,13 @@ mod tests {
             .spawn()
             .expect("起不了客户端子进程");
 
-        let (relay_side, _peer) =
-            tokio::task::spawn_blocking(move || listener.accept().unwrap())
-                .await
-                .unwrap();
+        let target = listener.local_addr().unwrap();
+        let (relay_side, _peer) = tokio::task::spawn_blocking(move || listener.accept().unwrap())
+            .await
+            .unwrap();
         relay_side.set_nonblocking(true).unwrap();
         let relay_side = TcpStream::from_std(relay_side).unwrap();
 
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
         tokio::spawn(async move {
             let _ = relay.handle_orig(relay_side, target).await;
         });
@@ -671,8 +671,12 @@ mod tests {
 
         assert_eq!(records.len(), 1, "应该记下一条连接");
         let record = &records[0];
-        assert_eq!(record.info.pid, client.id(), "查到的是别人，不是发起连接的那个进程");
-        assert_eq!(record.info.process.as_deref(), Some("python3"), "程序名不对");
+        assert_eq!(record.info.pid, client.id(), "查到的进程不对");
+        assert_eq!(
+            record.info.process.as_deref(),
+            Some("python3"),
+            "程序名不对"
+        );
         assert_eq!(record.time.len(), 8, "时间应该是 HH:MM:SS：{}", record.time);
     }
 

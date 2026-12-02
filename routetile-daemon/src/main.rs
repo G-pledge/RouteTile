@@ -24,8 +24,7 @@ struct Args {
     #[arg(short, long, default_value = "/etc/routetile/config.toml")]
     config: PathBuf,
 
-    /// cgroup 路径（要代理的进程组）。默认只用专用子组，
-    /// 避免把整台机器的流量一起接管
+    /// cgroup 路径（intercept = Cgroup 时要接管的进程组；默认 All 时不作限制）
     #[arg(short = 'g', long, default_value = "/sys/fs/cgroup/routetile")]
     cgroup: PathBuf,
 
