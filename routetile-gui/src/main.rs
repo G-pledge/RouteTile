@@ -1,6 +1,8 @@
 mod dpi;
 mod ipc;
+mod logo;
 mod theme;
+mod tray;
 
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, text, text_input, tooltip, Space,
@@ -11,7 +13,8 @@ use iced::{
 };
 use routetile_core::config::{InterceptScope, NamedProxy, Rule, RuleAction};
 use routetile_core::types::{
-    ConnectionRecord, ConnectionStatus, MatchPattern, ProxyAction, ProxyAuth, ProxyTarget, ProxyType,
+    ConnectionRecord, ConnectionStatus, MatchPattern, Protocol, ProxyAction, ProxyAuth,
+    ProxyTarget, ProxyType,
 };
 use routetile_core::Config;
 use std::net::SocketAddr;
@@ -30,6 +33,27 @@ const DEV_BIG: f32 = 36.0;
 type El<'a> = Element<'a, Message, Pixel>;
 
 pub fn main() -> iced::Result {
+    tray::ensure_desktop_integration();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let direct_window = args.iter().any(|a| a == "--window")
+        || std::env::var_os("ROUTETILE_NO_TRAY").is_some()
+        || std::env::var_os("ROUTETILE_AUTOSTART_MS").is_some()
+        || std::env::var_os("ROUTETILE_AUTOSTOP_MS").is_some()
+        || std::env::var_os("ROUTETILE_AUTOSUBMIT_MS").is_some();
+    let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
+
+    if !direct_window {
+        // 已有托盘在跑时直接请它呼出主界面，避免重复多开
+        if tray::try_show_existing() {
+            return Ok(());
+        }
+        // 启动常驻系统托盘；若当前环境不支持 D-Bus 托盘则自动降级为直接开窗
+        if tray::run_tray_host(start_minimized).is_ok() {
+            return Ok(());
+        }
+    }
+
     let scale = dpi::detect_scale();
 
     App::run(Settings {
@@ -41,6 +65,10 @@ pub fn main() -> iced::Result {
         window: iced::window::Settings {
             // 窗口尺寸也按设备像素给，保证内部布局能落在整像素网格上
             size: Size::new(1280.0 / scale, 820.0 / scale),
+            icon: logo::window_icon(),
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "routetile".to_string(),
+            },
             ..Default::default()
         },
         flags: scale,
@@ -1342,8 +1370,12 @@ impl Application for App {
 
         let header = container(
             row![
-                text("◆").size(p(DEV_BIG)).style(TextKind::Gold),
-                text(" ROUTETILE").size(p(DEV_BIG)).style(TextKind::Gold),
+                iced::widget::Image::new(logo::header_image_handle())
+                    .width(Length::Fixed(p(36.0)))
+                    .height(Length::Fixed(p(36.0)))
+                    .filter_method(iced::widget::image::FilterMethod::Nearest),
+                Space::with_width(Length::Fixed(p(10.0))),
+                text("ROUTETILE").size(p(DEV_BIG)).style(TextKind::Gold),
                 Space::with_width(Length::Fixed(p(16.0))),
                 text("进程级网络代理").size(p(DEV_TEXT)).style(TextKind::Muted),
                 Space::with_width(Length::Fill),
@@ -1733,6 +1765,7 @@ impl App {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
         let time_col = p(110.0);
+        let proto_col = p(56.0);
         let process_col = p(144.0);
         let rule_col = p(180.0);
         let action_col = p(72.0);
@@ -1743,6 +1776,9 @@ impl App {
         let header = row![
             container(text("时间").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(time_col)),
+            Space::with_width(Length::Fixed(gap)),
+            container(text("协议").size(size).style(TextKind::Muted))
+                .width(Length::Fixed(proto_col)),
             Space::with_width(Length::Fixed(gap)),
             text("目标").size(size).style(TextKind::Muted).width(Length::Fill),
             Space::with_width(Length::Fixed(gap)),
@@ -1835,10 +1871,18 @@ impl App {
                     None => status_cell,
                 };
 
+                let (proto_label, proto_kind) = match record.info.protocol {
+                    Protocol::Tcp => ("TCP", TextKind::Muted),
+                    Protocol::Udp => ("UDP", TextKind::Cyan),
+                };
+
                 rows = rows.push(
                     row![
                         container(text(time).size(size).style(TextKind::Muted))
                             .width(Length::Fixed(time_col)),
+                        Space::with_width(Length::Fixed(gap)),
+                        container(text(proto_label).size(size).style(proto_kind))
+                            .width(Length::Fixed(proto_col)),
                         Space::with_width(Length::Fixed(gap)),
                         text(target).size(size).style(TextKind::Gold).width(Length::Fill),
                         Space::with_width(Length::Fixed(gap)),
@@ -1912,7 +1956,7 @@ impl App {
 
         let mut list = column![
             container(
-                text("应用请直接连接目标，不要启用 Clash 系统代理或应用内代理；RouteTile 接管 TCP 后再按规则转发。UDP / QUIC、root 程序和本机回环连接暂不接管。")
+                text("应用请直接连接目标，不要启用 Clash 系统代理或应用内代理；RouteTile 接管 TCP 和 UDP（含 QUIC / DNS）后按规则转发。UDP 走代理需使用 SOCKS5 代理；root 程序和本机回环连接暂不接管。")
                     .size(size)
                     .style(TextKind::Muted)
                     .width(Length::Fill),
@@ -3005,6 +3049,16 @@ fn candidate_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// 找到第一个已存在的配置文件（并转成绝对路径），供托盘直接启停服务时使用。
+pub(crate) fn find_existing_config_path() -> Option<PathBuf> {
+    for path in candidate_paths() {
+        if path.exists() {
+            return Some(std::fs::canonicalize(&path).unwrap_or(path));
+        }
+    }
+    None
+}
+
 async fn load_config() -> Result<(Config, PathBuf, bool), String> {
     let mut tried = Vec::new();
 
@@ -3154,8 +3208,8 @@ fn pkexec_available() -> bool {
             .unwrap_or(false)
 }
 
-/// 通过系统授权窗口（pkexec）启动守护进程。
-async fn start_daemon(config_path: PathBuf) -> Result<(), String> {
+/// 通过系统授权窗口（pkexec）启动守护进程（同步拉起，窗口和系统托盘共用）。
+pub(crate) fn start_daemon_process(config_path: PathBuf) -> Result<(), String> {
     let binary = daemon_binary();
     if !binary.exists() {
         return Err(format!("找不到守护进程程序 {}", binary.display()));
@@ -3194,6 +3248,10 @@ async fn start_daemon(config_path: PathBuf) -> Result<(), String> {
                 format!("调用 pkexec 失败: {}", e)
             }
         })
+}
+
+async fn start_daemon(config_path: PathBuf) -> Result<(), String> {
+    start_daemon_process(config_path)
 }
 
 #[cfg(test)]

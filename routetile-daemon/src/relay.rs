@@ -6,6 +6,7 @@
 //! 3. 查规则引擎拿到动作（直连 / 走代理 / 拒绝）
 //! 4. 建上游连接，双向搬运字节
 
+use crate::dns_cache::DnsCache;
 use crate::proc_lookup;
 use crate::proxy_handler::{self, Target};
 use crate::sniff::{self, Sniffed};
@@ -30,6 +31,7 @@ pub struct Relay {
     engine: Arc<RwLock<RuleEngine>>,
     stats: SharedStats,
     recent: Arc<Recent>,
+    dns_cache: Arc<DnsCache>,
     port: u16,
     /// 嗅探最多等多久
     sniff_budget: Duration,
@@ -44,6 +46,7 @@ impl Relay {
         engine: Arc<RwLock<RuleEngine>>,
         stats: SharedStats,
         recent: Arc<Recent>,
+        dns_cache: Arc<DnsCache>,
         port: u16,
         sniff_budget: Duration,
         cgroup: PathBuf,
@@ -53,6 +56,7 @@ impl Relay {
             engine,
             stats,
             recent,
+            dns_cache,
             port,
             sniff_budget,
             cgroup,
@@ -117,7 +121,8 @@ impl Relay {
         let host = if needs_domain {
             match sniff::sniff_host(&client, orig.port(), self.sniff_budget).await {
                 Sniffed::Host(host) => Some(host),
-                Sniffed::Unknown => None,
+                // 非 TLS/HTTP 的私有 TCP 协议嗅不到域名时，尝试从 DNS 缓存回查
+                Sniffed::Unknown => self.dns_cache.lookup(orig.ip()),
             }
         } else {
             None
@@ -391,6 +396,7 @@ mod tests {
             Arc::new(RwLock::new(engine)),
             stats,
             recent,
+            DnsCache::shared(),
             0,
             Duration::from_millis(30),
             PathBuf::from("/sys/fs/cgroup/routetile"),
@@ -629,6 +635,7 @@ mod tests {
             Arc::new(RwLock::new(RuleEngine::new(config))),
             stats,
             Arc::clone(&recent),
+            DnsCache::shared(),
             0,
             Duration::from_millis(30),
             PathBuf::from("/sys/fs/cgroup/routetile"),

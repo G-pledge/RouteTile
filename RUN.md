@@ -30,7 +30,7 @@
 sudo ./target/release/routetile-daemon --config config.toml
 ```
 
-默认 `intercept = "All"`，接管所有非 root 程序的 TCP 连接；回环连接会放行。
+默认 `intercept = "All"`，接管所有非 root 程序的 TCP 和 UDP 连接（含 QUIC / DNS）；回环、组播和广播流量会放行。
 需要限制范围时，改成 `intercept = "Cgroup"` 才只接管 `/sys/fs/cgroup/routetile`
 子组。使用这个限制模式时，要代理哪个程序，就在那个程序的终端里执行：
 
@@ -38,19 +38,25 @@ sudo ./target/release/routetile-daemon --config config.toml
 echo $$ | sudo tee /sys/fs/cgroup/routetile/cgroup.procs
 ```
 
-### 4. 启动 GUI
+### 4. 启动 GUI（带系统托盘）
 ```bash
+# 正常启动（打开主界面并驻留系统托盘；关掉窗口后仍留在托盘里）
 ./target/release/routetile-gui
+
+# 静默启动到系统托盘（不弹主窗口）
+./target/release/routetile-gui --minimized
 ```
 
-GUI 会自动连接到 daemon 并显示实时状态。界面上的「启动服务」会读取当前配置：默认
-`All` 不需要把程序放进路由组；只有使用 `Cgroup` 限制模式时，才需要用上面的命令加入程序。
+GUI 会自动连接到 daemon 并显示实时状态，并在桌面任务栏右下角驻留 8-bit 像素图标（绿点表示守护进程运行中、灰点表示未运行）：
+- **左键托盘图标**：显示 / 隐藏主界面（再次运行 `routetile-gui` 也会直接呼出已有实例，不会重复多开）
+- **右键托盘菜单**：显示/隐藏主界面、查看运行状态、启动/停止服务、重载配置、退出托盘或停止服务并退出
+- 界面上的「启动服务」会读取当前配置：默认 `All` 不需要把程序放进路由组；只有使用 `Cgroup` 限制模式时，才需要用上面的命令加入程序。
 
 ## 功能说明
 
 **daemon**：后台守护进程
-- BPF 观测 IPv4 TCP 连接，nftables 将被接管的 TCP 连接重定向到本地中继
-- 规则匹配和代理转发；Clash 等本地代理作为 RouteTile 的上游出口
+- BPF 观测连接，nftables 与策略路由将被接管的 TCP（redirect）和 UDP（TPROXY）流量送入本地中继
+- 规则匹配和代理转发（TCP 支持 SOCKS5 / HTTP，UDP 支持 SOCKS5 UDP 并维护 DNS 域名缓存）；Clash 等本地代理作为 RouteTile 的上游出口
 - IPC 服务器（/var/run/routetile.sock）
 
 **cli**：命令行工具
@@ -59,19 +65,19 @@ GUI 会自动连接到 daemon 并显示实时状态。界面上的「启动服�
 - 查看状态
 
 **gui**：图形界面（三个页签）
-- 仪表盘：daemon 状态、计数、连接记录表（时间 / 目标 / 程序 / 命中规则 / 动作 / 状态）；不显示日志块，日志从右上角 ▤ 按钮打开
+- 仪表盘：daemon 状态、计数、连接记录表（时间 / 协议 / 目标 / 程序 / 命中规则 / 动作 / 状态）；不显示日志块，日志从右上角 ▤ 按钮打开
 - 代理：增删改代理服务器（表单是弹窗）
 - 规则表：增删改规则、调整顺序（表单是弹窗）
 
 ## 注意事项
 
-1. daemon 需要 root 权限加载 BPF 程序
+1. daemon 需要 root 权限加载 BPF 程序、安装 nftables 和 `ip rule`/`ip route` 策略路由
 2. 需要 Linux 5.10+ 内核
 3. cgroup v2 环境
 4. GUI 需要能访问 /var/run/routetile.sock
 5. 使用 RouteTile 接管时，应用应直接连接目标；不要同时启用 Clash 系统代理或应用内代理，否则应用会绕过 RouteTile 直接连 Clash，RouteTile 无法按原始目标和程序套用规则
-6. Clash 可继续运行并作为 RouteTile 的上游代理（例如 SOCKS5 `127.0.0.1:7897`）；RouteTile 自身发往已配置上游代理的连接会绕过重定向，避免循环
-7. UDP / QUIC 尚未接管。TCP 转发包含 IPv6 处理代码，但目前只完成 IPv4 的常规验证，IPv6 透明接管还没有做端到端验证
+6. Clash 可继续运行并作为 RouteTile 的上游代理（例如把 `127.0.0.1:7897` 配成 `Socks5` 即可同时转发 TCP 和 UDP）；RouteTile 自身发往已配置上游代理的连接会绕过重定向，避免循环
+7. UDP 走代理时上游必须配置为 SOCKS5 代理（HTTP 代理协议不支持 UDP，命中时连接表会明确提示失败原因）。TCP/UDP 均已包含 IPv6 路径，但目前以 IPv4 为主要验证环境
 
 ## 图形界面说明
 

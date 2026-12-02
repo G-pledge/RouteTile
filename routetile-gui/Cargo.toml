@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 # GUI 框架
-iced = { version = "0.12", features = ["tokio", "advanced"] }
+iced = { version = "0.12", features = ["tokio", "advanced", "image"] }
+# 系统托盘（原生 KDE / freedesktop StatusNotifierItem，纯 Rust 走 D-Bus）
+ksni = "0.3"
 # 本地依赖
 routetile-core = { path = "../routetile-core" }
 # 通用依赖

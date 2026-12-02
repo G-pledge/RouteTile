@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RouteTile
+GenericName=进程级网络代理
+Comment=Linux 进程级 TCP/UDP 透明代理与规则分流工具
+Exec=routetile-gui
+Icon=routetile
+Terminal=false
+Categories=Network;System;
+StartupWMClass=routetile

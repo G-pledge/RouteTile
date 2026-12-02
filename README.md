@@ -1,12 +1,12 @@
 # RouteTile
 
-基于 eBPF 和 cgroup 的 Linux 进程级 TCP 代理工具，可按程序、目标地址和端口匹配规则。
+基于 eBPF 和 cgroup 的 Linux 进程级 TCP/UDP 代理工具，可按程序、目标地址和端口匹配规则。
 
 ## 特性
 
-- **内核连接观测**：使用 eBPF 观测连接，配合 nftables 将 TCP 流量送入本地中继
+- **内核连接观测与透明接管**：使用 eBPF 观测连接，配合 nftables（TCP redirect + UDP TPROXY）将流量送入本地中继
 - **细粒度规则**：按域名、IP、CIDR、端口、进程分组配置路由策略
-- **TCP 代理**：IPv4 TCP 连接可按规则直连、经 SOCKS5 / HTTP CONNECT 代理或拒绝；UDP 尚未实现
+- **TCP + UDP 全接管**：TCP 支持直连、SOCKS5 / HTTP CONNECT 代理或拒绝；UDP（含 QUIC / DNS）支持直连、SOCKS5 UDP 代理或拒绝，并借助 DNS 缓存支持域名规则
 - **现代架构**：daemon + CLI + GUI 分离设计，低权限 GUI，高性能 IPC
 
 ## 系统要求
@@ -32,32 +32,30 @@ routetile-daemon (root)  ←→  routetile-cli (user)
 - [x] 守护进程（IPC、统计、配置热重载）
 - [x] 命令行工具
 - [x] GUI（8-bit 像素风格）
-- [x] 真正的流量转发（TCP，含 TLS SNI / HTTP Host 嗅探）
-- [x] TCP 连接的进程归属（中继按本地和远端地址匹配进程 socket）
+- [x] 真正的流量转发（TCP 含 TLS SNI / HTTP Host 嗅探；UDP 透明代理含 SOCKS5 UDP 与 DNS 缓存）
+- [x] TCP / UDP 连接的进程归属（中继按本地和远端地址匹配进程 socket）
 
 ## 数据面怎么走
 
 ```
-进程发起 IPv4 TCP connect() ──▶ nftables OUTPUT 重定向（按接管范围）
-                                      │
-                                      ▼
-                             本地中继 127.0.0.1:12345
-                                      ▲
-                                      │
-                               eBPF 连接观测
-                                      │
-                                      ├─ SO_ORIGINAL_DST 取回原始目标
-                                      ├─ 嗅探 TLS SNI / HTTP Host（有域名规则时）
-                                      ├─ 规则引擎判定
-                                      └─ 直连 / SOCKS5 / HTTP CONNECT → 双向搬运
+TCP connect() ──▶ nftables OUTPUT redirect ──┐
+                                             ▼
+UDP 发包 ──▶ nftables route 打标 → 策略路由 lo → prerouting TPROXY ──▶ 本地中继 127.0.0.1:12345
+                                                                              ▲
+                                                                       eBPF 连接观测
+                                                                              │
+                                             ├─ TCP: SO_ORIGINAL_DST / UDP: IP_ORIGDSTADDR 取回原始目标
+                                             ├─ 嗅探 TLS SNI / HTTP Host 或 DNS 缓存反查域名
+                                             ├─ 规则引擎判定（含进程归属反查）
+                                             └─ 直连 / SOCKS5 (TCP+UDP) / HTTP CONNECT (TCP) → 双向搬运
 ```
 
 为什么要 nftables：eBPF 的 connect 钩子能在内核里改写目标地址，但改写之后
 用户态就拿不到「原始目标」了（钩子里没有可靠的关联键可以交给用户态）。
-只有 netfilter 的 NAT 重定向能保留原始目标，用户态再用 `SO_ORIGINAL_DST` 取回来。
-所以分工是：eBPF 负责观测和上报，nftables 负责把流量引到中继，中继负责真正转发。
+TCP 靠 netfilter NAT 重定向 + `SO_ORIGINAL_DST` 取回原始目标；UDP 靠 nftables TPROXY +
+策略路由 + `IP_ORIGDSTADDR` 原样交付并透明伪造源地址回包。
 
-防回环依赖中继出站 socket 的 `SO_MARK` 标记及 nftables 的回环地址放行。当前 root 用户流量也被放行；UDP / QUIC 尚未接管。中继和 nftables 包含 IPv6 处理路径，但还没有端到端验证。
+防回环依赖中继出站 socket 的 `SO_MARK` 标记及 nftables 的回环/组播/广播放行。当前 root 用户流量默认放行；UDP 走代理需要上游为 SOCKS5 代理（HTTP 代理协议本身不支持 UDP）。IPv6 已包含处理路径，常规端到端验证仍以 IPv4 为主。
 
 ## GUI
 
