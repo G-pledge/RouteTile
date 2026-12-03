@@ -30,7 +30,7 @@ pub async fn sniff_host(stream: &TcpStream, port: u16, budget: Duration) -> Snif
     }
 
     let deadline = Instant::now() + budget;
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; 8192];
 
     loop {
         let read = match timeout_at(deadline, stream.peek(&mut buf)).await {

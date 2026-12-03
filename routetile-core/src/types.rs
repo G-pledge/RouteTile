@@ -6,6 +6,9 @@ use std::net::{IpAddr, SocketAddr};
 pub struct ConnectionInfo {
     /// 目标地址（域名或 IP）
     pub destination: String,
+    /// 原始目标 IP（当 `destination` 为嗅探/缓存得到的域名时保留，用于 IpCidr 匹配）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<IpAddr>,
     /// 目标端口
     pub port: u16,
     /// 源进程 PID

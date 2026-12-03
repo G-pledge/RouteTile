@@ -273,19 +273,15 @@ impl UdpRelay {
         };
 
         let is_dns = key.orig_dst.port() == 53;
-        let needs_domain = self
-            .engine
-            .read()
-            .map(|engine| engine.uses_domain_rules())
-            .unwrap_or(false);
 
-        // 1. 尝试识别域名：DNS 查询从请求报文读；其它 UDP 查 DNS 缓存
+        // 1. 尝试识别域名：DNS 查询从请求报文读；其它 UDP 总是查 DNS 缓存
+        //    （即使规则没写域名条件，传域名给 SOCKS5 代理远程解析也能避免 IPv6 节点不通或 DNS 污染）
         let dns_query_domain = if is_dns {
             dns_cache::parse_query_name(&first_payload)
         } else {
             None
         };
-        let cached_domain = if !is_dns && needs_domain {
+        let cached_domain = if !is_dns {
             self.dns_cache.lookup(key.orig_dst.ip())
         } else {
             None
@@ -309,24 +305,30 @@ impl UdpRelay {
             proxy_handler::ip_target(key.orig_dst.ip(), key.orig_dst.port())
         };
 
-        // 2. 反查归属进程
-        let owner = match self.intercept {
-            InterceptScope::Cgroup => {
-                let candidates = proc_lookup::cgroup_pids(&self.cgroup);
-                proc_lookup::owner_of_udp_connection(key.client, key.orig_dst, &candidates)
+        // 2. 在阻塞线程池里反查归属进程，避免阻塞 Tokio 异步转发线程
+        let intercept = self.intercept;
+        let cgroup = self.cgroup.clone();
+        let (pid, process, exe) = tokio::task::spawn_blocking(move || {
+            let owner = match intercept {
+                InterceptScope::Cgroup => {
+                    let candidates = proc_lookup::cgroup_pids(&cgroup);
+                    proc_lookup::owner_of_udp_connection(key.client, key.orig_dst, &candidates)
+                }
+                InterceptScope::All => {
+                    proc_lookup::owner_of_udp_connection_anywhere(key.client, key.orig_dst)
+                }
+            };
+            match owner.and_then(proc_lookup::process_info) {
+                Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe),
+                None => (0, None, None),
             }
-            InterceptScope::All => {
-                proc_lookup::owner_of_udp_connection_anywhere(key.client, key.orig_dst)
-            }
-        };
-
-        let (pid, process, exe) = match owner.and_then(proc_lookup::process_info) {
-            Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe),
-            None => (0, None, None),
-        };
+        })
+        .await
+        .unwrap_or((0, None, None));
 
         let conn = ConnectionInfo {
             destination: display_host.clone(),
+            ip: Some(key.orig_dst.ip()),
             port: key.orig_dst.port(),
             pid,
             process,
@@ -631,8 +633,12 @@ impl UdpRelay {
                                         key.orig_dst
                                     } else {
                                         match src_target {
-                                            Target::Ip(addr) => addr,
-                                            Target::Name { .. } => key.orig_dst,
+                                            Target::Ip(addr)
+                                                if addr.is_ipv4() == key.client.is_ipv4() =>
+                                            {
+                                                addr
+                                            }
+                                            _ => key.orig_dst,
                                         }
                                     };
                                     if let Err(err) = reply.send(reply_src, payload).await {
@@ -1191,5 +1197,91 @@ mod tests {
         assert_eq!(records[0].info.destination, "www.google.com");
         assert_eq!(records[0].rule_name.as_deref(), Some("拒绝 Google"));
         assert_eq!(records[0].status, ConnectionStatus::Rejected);
+    }
+
+    /// 联调本机 127.0.0.1:7897 的 SOCKS5 UDP ASSOCIATE：
+    /// 真实向 8.8.8.8:53 发起 github.com DNS 查询，验证回包并写入 DnsCache。
+    #[tokio::test]
+    #[ignore]
+    async fn 真实_socks5_代理转发_udp_dns_并写入缓存() {
+        let mut cfg = base_config();
+        cfg.proxies.push(NamedProxy {
+            name: "clash".into(),
+            addr: "127.0.0.1:7897".parse().unwrap(),
+            proxy_type: ProxyType::Socks5,
+            auth: None,
+        });
+        cfg.rules.push(Rule {
+            name: Some("GitHub 走代理".into()),
+            matches: vec![MatchPattern::DomainSuffix("github.com".into())],
+            action: RuleAction::Proxy {
+                Proxy: "clash".into(),
+            },
+        });
+
+        let stats = crate::stats::Stats::shared();
+        let recent = Recent::shared();
+        let dns_cache = DnsCache::shared();
+        let mut relay = UdpRelay::new(
+            Arc::new(RwLock::new(RuleEngine::new(cfg))),
+            Arc::clone(&stats),
+            Arc::clone(&recent),
+            Arc::clone(&dns_cache),
+            0,
+            PathBuf::from("/sys/fs/cgroup/routetile"),
+            InterceptScope::Cgroup,
+        );
+        relay.idle_timeout = Duration::from_secs(5);
+        let relay = Arc::new(relay);
+
+        // 构造标准 DNS A 查询：github.com
+        let mut query = vec![
+            0xab, 0xcd, // ID
+            0x01, 0x00, // RD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in ["github", "com"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0x00);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+        let dns_server: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        relay.dispatch_datagram(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55599),
+            dns_server,
+            query,
+            ReplyChannel::TestChannel(reply_tx),
+        );
+
+        let (src, payload) = tokio::time::timeout(Duration::from_secs(10), reply_rx.recv())
+            .await
+            .expect("等待真实 SOCKS5 UDP DNS 回包超时（请确认 127.0.0.1:7897 开启了 SOCKS5 UDP）")
+            .expect("回包通道关闭");
+
+        let (domain, answers) = dns_cache::parse_response_records(&payload)
+            .expect("收到的不是有效的 DNS A 响应");
+        println!(
+            "SOCKS5 UDP DNS 响应来源: {}，域名: {}，解析记录: {:?}",
+            src, domain, answers
+        );
+        assert_eq!(domain, "github.com");
+        assert!(!answers.is_empty());
+
+        let first_ip = answers[0].0;
+        assert_eq!(
+            dns_cache.lookup(first_ip).as_deref(),
+            Some("github.com"),
+            "DNS 响应应自动写入共享缓存"
+        );
+        let records = recent.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].info.protocol, Protocol::Udp);
+        assert_eq!(records[0].info.destination, "github.com");
+        assert_eq!(records[0].rule_name.as_deref(), Some("GitHub 走代理"));
+        assert_eq!(records[0].status, ConnectionStatus::Connected);
     }
 }

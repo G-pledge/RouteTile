@@ -82,7 +82,7 @@ pub fn set_self_mark(fd: libc::c_int) {
     }
 }
 
-/// 建立一个带 SO_MARK 标记的 TCP 连接。
+/// 建立一个带 SO_MARK 标记的 TCP 连接（关闭 Nagle 延迟，减少握手往返耗时）。
 async fn connect_marked(addr: SocketAddr) -> io::Result<TcpStream> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
@@ -90,7 +90,9 @@ async fn connect_marked(addr: SocketAddr) -> io::Result<TcpStream> {
         TcpSocket::new_v6()?
     };
     set_self_mark(socket.as_raw_fd());
-    socket.connect(addr).await
+    let stream = socket.connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// 绑定一个带 SO_MARK 标记的出站 UDP 套接字。
@@ -559,5 +561,40 @@ mod tests {
         };
         let assoc = open_socks5_udp(&proxy).await.unwrap();
         assert_eq!(assoc.relay_addr, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port));
+    }
+
+    /// 联调本机 127.0.0.1:7897 的 SOCKS5 TCP 转发（需本机代理在线）。
+    #[tokio::test]
+    #[ignore]
+    async fn 真实_socks5_代理_tcp_连通() {
+        let proxy = ProxyTarget {
+            addr: "127.0.0.1:7897".parse().unwrap(),
+            proxy_type: ProxyType::Socks5,
+            auth: None,
+        };
+        let dest = Target::Name {
+            host: "github.com".into(),
+            port: 80,
+        };
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            open_via(&proxy, &dest),
+        )
+        .await
+        .expect("SOCKS5 TCP 连接超时")
+        .expect("SOCKS5 TCP 连接失败");
+
+        stream
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf))
+            .await
+            .expect("读取响应超时")
+            .expect("读取响应失败");
+        let head = String::from_utf8_lossy(&buf[..n]);
+        println!("SOCKS5 TCP 响应首行: {}", head.lines().next().unwrap_or(""));
+        assert!(head.starts_with("HTTP/1."), "意外的 HTTP 响应: {}", head);
     }
 }

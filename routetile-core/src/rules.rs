@@ -78,10 +78,51 @@ impl RuleEngine {
         }
     }
 
-    /// 检查单条规则是否匹配
+    /// 检查单条规则是否匹配：
+    /// - 同一维度（程序 / 目标地址 / 端口）内多个条件为「任一命中（OR）」
+    ///   例如同条规则写多个程序 `brave` + `chrome`，或写多个域名后缀 `google.com` + `googleapis.com`
+    /// - 不同维度之间为「同时满足（AND）」
+    ///   例如 `程序 = chrome` 且 `目标 = github.com` 且 `端口 = 443`
     fn rule_matches(&self, rule: &Rule, conn: &ConnectionInfo) -> bool {
-        // 所有 matches 都要满足（AND 关系）
-        rule.matches.iter().all(|pattern| self.pattern_matches(pattern, conn))
+        if rule.matches.is_empty() {
+            return false;
+        }
+
+        let mut has_process = false;
+        let mut process_ok = false;
+        let mut has_target = false;
+        let mut target_ok = false;
+        let mut has_port = false;
+        let mut port_ok = false;
+
+        for pattern in &rule.matches {
+            match pattern {
+                MatchPattern::Process(_) => {
+                    has_process = true;
+                    if !process_ok && self.pattern_matches(pattern, conn) {
+                        process_ok = true;
+                    }
+                }
+                MatchPattern::Port(_) | MatchPattern::PortRange(_, _) => {
+                    has_port = true;
+                    if !port_ok && self.pattern_matches(pattern, conn) {
+                        port_ok = true;
+                    }
+                }
+                MatchPattern::Domain(_)
+                | MatchPattern::DomainSuffix(_)
+                | MatchPattern::DomainKeyword(_)
+                | MatchPattern::IpCidr(_)
+                | MatchPattern::HostGlob(_) => {
+                    has_target = true;
+                    if !target_ok && self.pattern_matches(pattern, conn) {
+                        target_ok = true;
+                    }
+                }
+            }
+        }
+
+        (!has_process || process_ok) && (!has_target || target_ok) && (!has_port || port_ok)
     }
 
     /// 检查单个模式是否匹配
@@ -100,8 +141,10 @@ impl RuleEngine {
                 conn.destination.to_lowercase().contains(&keyword.to_lowercase())
             }
             MatchPattern::IpCidr(cidr) => {
-                // 尝试把 destination 解析为 IP
-                if let Ok(ip) = conn.destination.parse::<IpAddr>() {
+                // 优先用原始目标 IP（即使 destination 已嗅探成域名也能命中网段规则）
+                if let Some(ip) = conn.ip {
+                    cidr.contains(&ip)
+                } else if let Ok(ip) = conn.destination.parse::<IpAddr>() {
                     cidr.contains(&ip)
                 } else {
                     false
@@ -197,6 +240,7 @@ mod tests {
 
         let mut conn = ConnectionInfo {
             destination: "example.com".into(),
+            ip: None,
             port: 443,
             pid: 100,
             process: Some("chrome".into()),
@@ -245,6 +289,7 @@ mod tests {
 
         let conn = ConnectionInfo {
             destination: "192.168.1.20".into(),
+            ip: None,
             port: 80,
             pid: 1,
             process: None,
@@ -274,6 +319,7 @@ mod tests {
         // 应该匹配
         let conn1 = ConnectionInfo {
             destination: "www.example.com".into(),
+            ip: None,
             port: 443,
             pid: 1234,
             process: None,
@@ -286,6 +332,7 @@ mod tests {
         // 应该匹配（完全匹配）
         let conn2 = ConnectionInfo {
             destination: "example.com".into(),
+            ip: None,
             port: 443,
             pid: 1234,
             process: None,
@@ -298,6 +345,7 @@ mod tests {
         // 不应该匹配（前缀不带点）
         let conn3 = ConnectionInfo {
             destination: "notexample.com".into(),
+            ip: None,
             port: 443,
             pid: 1234,
             process: None,
@@ -328,6 +376,7 @@ mod tests {
         // 应该匹配
         let conn1 = ConnectionInfo {
             destination: "192.168.1.1".into(),
+            ip: None,
             port: 80,
             pid: 1234,
             process: None,
@@ -337,9 +386,22 @@ mod tests {
         let result = engine.match_connection(&conn1);
         assert!(matches!(result.action, ProxyAction::Direct));
 
+        // 即使 destination 已嗅探为域名，原始 IP 仍能命中网段规则
+        let conn_sniffed = ConnectionInfo {
+            destination: "router.local".into(),
+            ip: Some("192.168.1.1".parse().unwrap()),
+            port: 443,
+            pid: 1234,
+            process: None,
+            exe: None,
+            protocol: Protocol::Tcp,
+        };
+        assert!(matches!(engine.match_connection(&conn_sniffed).action, ProxyAction::Direct));
+
         // 不应该匹配
         let conn2 = ConnectionInfo {
             destination: "10.0.0.1".into(),
+            ip: None,
             port: 80,
             pid: 1234,
             process: None,
@@ -348,5 +410,65 @@ mod tests {
         };
         let result = engine.match_connection(&conn2);
         assert!(matches!(result.action, ProxyAction::Reject));
+    }
+
+    #[test]
+    fn 同维度多条件按或匹配_跨维度按且匹配() {
+        let engine = RuleEngine::new(crate::config::Config {
+            proxies: vec![],
+            rules: vec![
+                Rule {
+                    name: Some("多程序".into()),
+                    matches: vec![
+                        MatchPattern::Process("brave".into()),
+                        MatchPattern::Process("chrome".into()),
+                        MatchPattern::DomainSuffix("google.com".into()),
+                        MatchPattern::DomainSuffix("googleapis.com".into()),
+                        MatchPattern::Port(443),
+                    ],
+                    action: RuleAction::Simple("Direct".into()),
+                },
+                Rule {
+                    name: Some("多网段".into()),
+                    matches: vec![
+                        MatchPattern::IpCidr("127.0.0.0/8".parse().unwrap()),
+                        MatchPattern::IpCidr("192.168.0.0/16".parse().unwrap()),
+                    ],
+                    action: RuleAction::Simple("Direct".into()),
+                },
+            ],
+            default_action: ProxyAction::Reject,
+            ..Default::default()
+        });
+
+        let make = |proc_name: &str, dest: &str, port: u16| ConnectionInfo {
+            destination: dest.into(),
+            ip: None,
+            port,
+            pid: 1,
+            process: Some(proc_name.into()),
+            exe: None,
+            protocol: Protocol::Tcp,
+        };
+
+        // chrome + googleapis.com + 443：三个维度各自任一命中 → 命中「多程序」
+        assert_eq!(
+            engine.match_connection(&make("chrome", "fonts.googleapis.com", 443)).rule_name.as_deref(),
+            Some("多程序")
+        );
+        // brave + google.com + 443 → 命中「多程序」
+        assert_eq!(
+            engine.match_connection(&make("brave", "www.google.com", 443)).rule_name.as_deref(),
+            Some("多程序")
+        );
+        // 端口不对（跨维度 AND）→ 不命中
+        assert!(engine.match_connection(&make("chrome", "www.google.com", 80)).rule_name.is_none());
+        // 程序不对（跨维度 AND）→ 不命中
+        assert!(engine.match_connection(&make("firefox", "www.google.com", 443)).rule_name.is_none());
+        // 两个网段命中其一 → 命中「多网段」
+        assert_eq!(
+            engine.match_connection(&make("curl", "192.168.1.10", 80)).rule_name.as_deref(),
+            Some("多网段")
+        );
     }
 }

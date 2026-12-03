@@ -147,6 +147,7 @@ mod tests {
         routetile_core::ConnectionRecord {
             info: routetile_core::ConnectionInfo {
                 destination: "example.test".into(),
+                ip: None,
                 port: 443,
                 pid: 1,
                 process: None,

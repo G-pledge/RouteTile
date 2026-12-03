@@ -1,15 +1,38 @@
 //! 找出「这条连接是谁发起的」。
 //!
 //! nftables 重定向后，中继接受连接拿到的对端是应用 socket 的本地端点；
-//! 原始目标由 `SO_ORIGINAL_DST` 单独取回。因此按完整本地和远端端点查找：
+//! 原始目标由 `SO_ORIGINAL_DST` / `IP_ORIGDSTADDR` 单独取回。查找步骤：
 //!
-//! 1. 从 `/proc/net/tcp*` 按本地和远端 IP、端口找到 socket inode
-//! 2. 在候选进程的 `/proc/<pid>/fd/*` 里找到谁持有这个 inode
-//!
-//! 候选进程分两种：
-//! - 「只管路由组」模式下只扫组里的进程，很快
-//! - 「全部接管」模式下整机都可能是发起者，只能扫所有进程的 fd，
-//!   本机实测 3400 个 fd 约 10ms（Python 量），Rust 更快，够用
+//! 1. 从 `/proc/net/tcp*` 或 `/proc/net/udp*` 按本地和远端 IP、端口找到 socket inode 及所属 uid
+//! 2. 「全部接管」模式下优先查最近命中的热 PID 缓存（浏览器所有网络来自同一个 NetworkService
+//!    进程，命中只需 <0.2ms），未命中时再按 uid 过滤扫描 `/proc/<pid>/fd/*`
+
+use std::collections::VecDeque;
+use std::os::unix::fs::MetadataExt;
+use std::sync::Mutex;
+
+const RECENT_PID_CAP: usize = 24;
+
+static RECENT_PIDS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+
+fn recent_pids_snapshot() -> Vec<u32> {
+    RECENT_PIDS
+        .lock()
+        .map(|q| q.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+fn remember_pid(pid: u32) {
+    if let Ok(mut q) = RECENT_PIDS.lock() {
+        if let Some(pos) = q.iter().position(|&p| p == pid) {
+            q.remove(pos);
+        }
+        q.push_front(pid);
+        if q.len() > RECENT_PID_CAP {
+            q.pop_back();
+        }
+    }
+}
 
 /// 进程的展示信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,17 +67,18 @@ pub fn owner_of_connection(
     remote: std::net::SocketAddr,
     candidates: &[u32],
 ) -> Option<u32> {
-    let inodes = inodes_on_connection(local, remote);
+    let entries = sockets_on_connection(local, remote);
+    let inodes: Vec<u64> = entries.iter().map(|(inode, _)| *inode).collect();
     find_owner_in_candidates(&inodes, candidates)
 }
 
-/// 全机反查：不限定候选进程，扫所有进程的 fd 找谁持有这条 TCP 连接。
+/// 全机反查：优先查最近命中的热 PID 缓存，未命中再按 socket uid 过滤扫描 `/proc`。
 pub fn owner_of_connection_anywhere(
     local: std::net::SocketAddr,
     remote: std::net::SocketAddr,
 ) -> Option<u32> {
-    let inodes = inodes_on_connection(local, remote);
-    find_owner_anywhere(&inodes)
+    let entries = sockets_on_connection(local, remote);
+    find_owner_anywhere(&entries)
 }
 
 /// 找出持有这条 UDP 会话的进程。
@@ -67,17 +91,18 @@ pub fn owner_of_udp_connection(
     remote: std::net::SocketAddr,
     candidates: &[u32],
 ) -> Option<u32> {
-    let inodes = inodes_on_udp_connection(local, remote);
+    let entries = sockets_on_udp_connection(local, remote);
+    let inodes: Vec<u64> = entries.iter().map(|(inode, _)| *inode).collect();
     find_owner_in_candidates(&inodes, candidates)
 }
 
-/// 全机反查 UDP 会话的发起进程。
+/// 全机反查 UDP 会话的发起进程（同样带热 PID 缓存和 uid 过滤）。
 pub fn owner_of_udp_connection_anywhere(
     local: std::net::SocketAddr,
     remote: std::net::SocketAddr,
 ) -> Option<u32> {
-    let inodes = inodes_on_udp_connection(local, remote);
-    find_owner_anywhere(&inodes)
+    let entries = sockets_on_udp_connection(local, remote);
+    find_owner_anywhere(&entries)
 }
 
 fn find_owner_in_candidates(inodes: &[u64], candidates: &[u32]) -> Option<u32> {
@@ -96,11 +121,24 @@ fn find_owner_in_candidates(inodes: &[u64], candidates: &[u32]) -> Option<u32> {
     None
 }
 
-fn find_owner_anywhere(inodes: &[u64]) -> Option<u32> {
-    if inodes.is_empty() {
+fn find_owner_anywhere(socket_entries: &[(u64, u32)]) -> Option<u32> {
+    if socket_entries.is_empty() {
         return None;
     }
 
+    let inodes: Vec<u64> = socket_entries.iter().map(|(inode, _)| *inode).collect();
+    let uids: Vec<u32> = socket_entries.iter().map(|(_, uid)| *uid).collect();
+
+    // 1. 快速路径：优先查最近命中的热进程（浏览器等网络大户基本一次命中）
+    let hot = recent_pids_snapshot();
+    for &pid in &hot {
+        if holds_any(pid, &inodes) {
+            remember_pid(pid);
+            return Some(pid);
+        }
+    }
+
+    // 2. 慢路径：扫描 /proc，跳过热缓存已查过的和 uid 不符的系统进程
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return None;
     };
@@ -113,9 +151,18 @@ fn find_owner_anywhere(inodes: &[u64]) -> Option<u32> {
         else {
             continue;
         };
+        if hot.contains(&pid) {
+            continue;
+        }
+        // 只打开同 uid 进程的 fd 目录，直接跳过大量 root 后台进程
+        if let Ok(meta) = entry.metadata() {
+            if !uids.contains(&meta.uid()) {
+                continue;
+            }
+        }
 
-        // 每个进程看一眼它的 fd 就能判定，命中就立刻返回
-        if holds_any(pid, inodes) {
+        if holds_any(pid, &inodes) {
+            remember_pid(pid);
             return Some(pid);
         }
     }
@@ -123,12 +170,15 @@ fn find_owner_anywhere(inodes: &[u64]) -> Option<u32> {
     None
 }
 
-/// `/proc/net/tcp*` 里本地和远端 IP、端口都匹配的 socket inode。
-fn inodes_on_connection(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> Vec<u64> {
-    let mut inodes = Vec::new();
+/// `/proc/net/tcp*` 里本地和远端 IP、端口都匹配的 `(inode, uid)`。
+fn sockets_on_connection(
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+) -> Vec<(u64, u32)> {
+    let mut results = Vec::new();
 
     if local.is_ipv4() != remote.is_ipv4() {
-        return inodes;
+        return results;
     }
 
     let files: &[&str] = if remote.is_ipv4() {
@@ -136,7 +186,7 @@ fn inodes_on_connection(local: std::net::SocketAddr, remote: std::net::SocketAdd
     } else if remote.is_ipv6() {
         &["/proc/net/tcp6"]
     } else {
-        return inodes;
+        return results;
     };
 
     for file in files {
@@ -145,7 +195,7 @@ fn inodes_on_connection(local: std::net::SocketAddr, remote: std::net::SocketAdd
         };
 
         for line in text.lines().skip(1) {
-            // sl local_address rem_address st ... uid timeout inode
+            // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.len() < 10 {
                 continue;
@@ -166,19 +216,22 @@ fn inodes_on_connection(local: std::net::SocketAddr, remote: std::net::SocketAdd
                 continue;
             }
 
-            if let Ok(inode) = fields[9].parse::<u64>() {
+            if let (Ok(uid), Ok(inode)) = (fields[7].parse::<u32>(), fields[9].parse::<u64>()) {
                 if inode != 0 {
-                    inodes.push(inode);
+                    results.push((inode, uid));
                 }
             }
         }
     }
 
-    inodes
+    results
 }
 
-/// `/proc/net/udp*` 里匹配这条 UDP 会话的 socket inode（精确匹配优先于未 connect / 通配匹配）。
-fn inodes_on_udp_connection(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> Vec<u64> {
+/// `/proc/net/udp*` 里匹配这条 UDP 会话的 `(inode, uid)`（精确匹配优先于未 connect / 通配匹配）。
+fn sockets_on_udp_connection(
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+) -> Vec<(u64, u32)> {
     if local.is_ipv4() != remote.is_ipv4() {
         return Vec::new();
     }
@@ -215,7 +268,7 @@ fn inodes_on_udp_connection(local: std::net::SocketAddr, remote: std::net::Socke
             let Some((remote_addr, remote_port)) = parse_proc_endpoint(fields[2]) else {
                 continue;
             };
-            let Ok(inode) = fields[9].parse::<u64>() else {
+            let (Ok(uid), Ok(inode)) = (fields[7].parse::<u32>(), fields[9].parse::<u64>()) else {
                 continue;
             };
             if inode == 0 {
@@ -224,17 +277,18 @@ fn inodes_on_udp_connection(local: std::net::SocketAddr, remote: std::net::Socke
 
             let local_exact = ip_equals_or_mapped(local_addr, local.ip());
             let local_any = local_addr.is_unspecified();
-            let remote_exact = remote_port == remote.port() && ip_equals_or_mapped(remote_addr, remote.ip());
+            let remote_exact =
+                remote_port == remote.port() && ip_equals_or_mapped(remote_addr, remote.ip());
             let remote_unconnected = remote_port == 0 && remote_addr.is_unspecified();
 
             if local_exact && remote_exact {
-                exact.push(inode);
+                exact.push((inode, uid));
             } else if local_any && remote_exact {
-                connected_any_local.push(inode);
+                connected_any_local.push((inode, uid));
             } else if local_exact && remote_unconnected {
-                unconnected_exact_local.push(inode);
+                unconnected_exact_local.push((inode, uid));
             } else if local_any && remote_unconnected {
-                unconnected_any_local.push(inode);
+                unconnected_any_local.push((inode, uid));
             }
         }
     }

@@ -111,21 +111,18 @@ impl Relay {
     ///
     /// 拆出来是为了能直接测：测试里不需要真的装 nftables 规则。
     pub async fn handle_orig(&self, client: TcpStream, orig: SocketAddr) -> Result<()> {
-        // 只有配置里存在域名规则时才值得花时间嗅探
-        let needs_domain = self
-            .engine
-            .read()
-            .map(|engine| engine.uses_domain_rules())
-            .unwrap_or(false);
+        let _ = client.set_nodelay(true);
 
-        let host = if needs_domain {
-            match sniff::sniff_host(&client, orig.port(), self.sniff_budget).await {
-                Sniffed::Host(host) => Some(host),
-                // 非 TLS/HTTP 的私有 TCP 协议嗅不到域名时，尝试从 DNS 缓存回查
-                Sniffed::Unknown => self.dns_cache.lookup(orig.ip()),
+        // 总是对常见 HTTP/HTTPS 端口嗅探 SNI / Host，并尝试从 DNS 缓存回查域名：
+        // 即使配置里没有域名规则（比如只配了按程序分流），把真实域名交给上游代理做远程解析
+        // 才能避开本地 DNS 污染和「本机有 IPv6 但代理节点不通 IPv6」导致的建连失败。
+        let host = match sniff::sniff_host(&client, orig.port(), self.sniff_budget).await {
+            Sniffed::Host(host) => {
+                // 反写进共享 DNS 缓存，让同站点后续的 UDP/QUIC 也能带上域名走远程解析
+                self.dns_cache.insert(orig.ip(), host.clone(), 300);
+                Some(host)
             }
-        } else {
-            None
+            Sniffed::Unknown => self.dns_cache.lookup(orig.ip()),
         };
 
         let dest = match &host {
@@ -137,35 +134,28 @@ impl Relay {
         };
 
         // 重定向过来的连接仍保留客户端原来的本地地址和端口，
-        // 所以能结合原始目标反查出是哪个程序发起的。
-        //
-        // 这里不再看「配置里有没有程序规则」：界面每一行都要显示程序，
-        // 没配程序规则也得认出来。查法跟着接管范围走：
-        // 只管路由组时只扫组里的进程，全部接管时只能扫全机。
-        let owner = {
-            // NAT 重定向保留原连接的本地地址和端口；只用源端口会在高并发时
-            // 把同端口、不同目标的连接误认成同一个程序。
-            let local = client.peer_addr().ok();
-            let remote = Some(orig);
-            match (self.intercept, local, remote) {
-                (InterceptScope::Cgroup, Some(local), Some(remote)) => {
-                    let candidates = proc_lookup::cgroup_pids(&self.cgroup);
-                    proc_lookup::owner_of_connection(local, remote, &candidates)
+        // 挪到阻塞线程池做 /proc 查表，绝不卡住 Tokio 异步转发线程。
+        let local = client.peer_addr().ok();
+        let intercept = self.intercept;
+        let cgroup = self.cgroup.clone();
+        let (pid, process, exe) = tokio::task::spawn_blocking(move || {
+            let owner = match (intercept, local) {
+                (InterceptScope::Cgroup, Some(local)) => {
+                    let candidates = proc_lookup::cgroup_pids(&cgroup);
+                    proc_lookup::owner_of_connection(local, orig, &candidates)
                 }
-                (InterceptScope::All, Some(local), Some(remote)) => {
-                    proc_lookup::owner_of_connection_anywhere(local, remote)
+                (InterceptScope::All, Some(local)) => {
+                    proc_lookup::owner_of_connection_anywhere(local, orig)
                 }
                 _ => None,
+            };
+            match owner.and_then(proc_lookup::process_info) {
+                Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe),
+                None => (0, None, None),
             }
-        };
-
-        let (pid, process, exe) = match owner.and_then(proc_lookup::process_info) {
-            Some(info) => {
-                let pid = owner.unwrap_or(0);
-                (pid, Some(info.name), info.exe)
-            }
-            None => (0, None, None),
-        };
+        })
+        .await
+        .unwrap_or((0, None, None));
 
         if pid == 0 {
             debug!(
@@ -177,6 +167,7 @@ impl Relay {
 
         let conn = ConnectionInfo {
             destination: dest.host(),
+            ip: Some(orig.ip()),
             port: orig.port(),
             pid,
             process,
@@ -258,6 +249,12 @@ impl Relay {
         match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
             Ok((c2s, s2c)) => {
                 debug!("连接结束：上行 {} 字节，下行 {} 字节", c2s, s2c);
+                self.recent.update(record_id, ConnectionStatus::Closed, None);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                // 浏览器取消冗余预连接、切换页面或广告屏蔽主动掐断连接时，
+                // 写端会收到 Broken pipe，这属于正常断开，不标成红色失败。
+                debug!("对端提前关闭连接（Broken pipe）");
                 self.recent.update(record_id, ConnectionStatus::Closed, None);
             }
             Err(error) => {

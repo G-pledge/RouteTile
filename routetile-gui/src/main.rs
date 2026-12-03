@@ -584,8 +584,8 @@ struct App {
     config_path: Option<PathBuf>,
     /// 点了「启动服务」后开始计时，超时还没上线就提示手动命令
     start_pending: Option<std::time::Instant>,
-    /// 点「启动服务」的那个时刻（墙上时间），用来判断日志是不是这次写的
-    start_wall: Option<std::time::SystemTime>,
+    /// 点「启动服务」时 daemon.log 的字节偏移，只扫描这之后新增的日志行，防止抓到历史旧错
+    start_log_offset: Option<u64>,
     /// 「停止服务」请求已发出，等守护进程消失
     stop_pending: bool,
     /// 守护进程已答应退出，等它真的消失后给一句绿色确认
@@ -634,7 +634,7 @@ impl Application for App {
                 config: None,
                 config_path: None,
                 start_pending: None,
-                start_wall: None,
+                start_log_offset: None,
                 stop_pending: false,
                 stop_requested: false,
                 started_at: std::time::Instant::now(),
@@ -738,7 +738,7 @@ impl Application for App {
 
                 let manual = manual_daemon_command(&config_path);
                 self.start_pending = Some(std::time::Instant::now());
-                self.start_wall = Some(std::time::SystemTime::now());
+                self.start_log_offset = Some(current_daemon_log_len());
 
                 return Command::perform(
                     start_daemon(config_path),
@@ -1178,6 +1178,7 @@ impl Application for App {
                         }
                         if status.running {
                             self.start_pending = None;
+                            self.start_log_offset = None;
                         }
                         self.status = status;
                     }
@@ -1195,12 +1196,12 @@ impl Application for App {
                             ));
                         }
                         if let Some(started) = self.start_pending {
-                            // 启动失败时守护进程几秒内就自己退出，日志里留下 Error，
-                            // 先读它，别让用户对着「可能取消了密码框」瞎猜
-                            if started.elapsed().as_secs() >= 3 {
-                                if let Some(reason) = last_failure_since_auth(self.start_wall) {
+                            // 只扫描本次点「启动服务」之后新写进 daemon.log 的内容，
+                            // 避免把以前残留的旧 Error 误报成这次失败。
+                            if started.elapsed().as_secs() >= 2 {
+                                if let Some(reason) = last_failure_since_offset(self.start_log_offset) {
                                     self.start_pending = None;
-                                    self.start_wall = None;
+                                    self.start_log_offset = None;
                                     self.log("WM", &format!("守护进程启动失败：{}", reason));
                                     self.notice = Some((
                                         format!(
@@ -1213,10 +1214,10 @@ impl Application for App {
                                 }
                             }
 
-                            if started.elapsed().as_secs() >= 10 {
+                            if started.elapsed().as_secs() >= 30 {
                                 self.start_pending = None;
-                                self.start_wall = None;
-                                self.log("WM", "等了 10 秒仍未上线，可能授权被取消");
+                                self.start_log_offset = None;
+                                self.log("WM", "等了 30 秒仍未上线，可能授权被取消");
                                 self.notice = Some((
                                     format!(
                                         "等了 10 秒还没上线：可能取消了密码框，也可能启动报错。原因看 {}",
@@ -3114,30 +3115,43 @@ fn daemon_log_path() -> PathBuf {
         .join("daemon.log")
 }
 
-/// 从守护进程日志里找「这次启动」写下的错误说明。
-///
-/// 只有日志比授权时刻更新时才认，避免把上一次失败的原因当成本次原因。
-fn last_failure_since_auth(since: Option<std::time::SystemTime>) -> Option<String> {
-    failure_reason_in_log(&daemon_log_path(), since?)
+/// 当前守护进程日志文件长度（字节），用于只读取本次启动之后新增的日志。
+fn current_daemon_log_len() -> u64 {
+    std::fs::metadata(daemon_log_path())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+/// 从守护进程日志里找「这次启动」新写下的错误说明（只看 `offset` 之后的字节）。
+fn last_failure_since_offset(offset: Option<u64>) -> Option<String> {
+    failure_reason_in_log(&daemon_log_path(), offset?)
 }
 
 /// 同上，但路径可指定（便于测试）。
-fn failure_reason_in_log(path: &Path, since: std::time::SystemTime) -> Option<String> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    if modified < since {
+fn failure_reason_in_log(path: &Path, offset: u64) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let start_pos = usize::try_from(offset).ok()?;
+    if bytes.len() <= start_pos {
         return None;
     }
 
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes[start_pos..]);
     let plain = strip_ansi(&text);
 
     let lines: Vec<&str> = plain.lines().map(|line| line.trim()).collect();
     let start = lines.iter().rposition(|line| line.starts_with("Error"))?;
 
+    if lines[start].contains("Not authorized") || lines[start].contains("Request dismissed") {
+        return Some("未通过管理员密码授权".to_string());
+    }
+
     let mut parts = Vec::new();
     for line in lines[start..].iter().filter(|line| !line.is_empty()) {
+        // 遇到后续新的正常 INFO 启动日志就停止，别把无关行拼进报错里
+        if !parts.is_empty() && line.contains(" INFO ") {
+            break;
+        }
         parts.push((*line).to_string());
-        // Error 一行 + Caused by + 两三层原因，够看清问题了
         if parts.len() >= 5 {
             break;
         }
@@ -3485,26 +3499,37 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("daemon.log");
 
-        std::fs::write(
-            &path,
-            "\u{1b}[32m INFO\u{1b}[0m RouteTile daemon 启动中...\nError: 初始化 BPF 管理器失败\n\n\
-             Caused by:\n    0: 加载 BPF 程序失败\n    1: map error: Invalid argument\n",
-        )
-        .unwrap();
+        // 先写入一条历史旧错
+        let old = "Error executing command as another user: Not authorized\n";
+        std::fs::write(&path, old).unwrap();
+        let offset_after_old = old.len() as u64;
 
-        // 日志比授权时刻新：应该报出真实原因
-        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
-        let reason = failure_reason_in_log(&path, since).expect("应该找到原因");
+        // 本次启动只追加了正常 INFO 日志：绝不能把历史旧错误报成这次失败
+        let ok_append = format!("{old}2026-12-03T04:00:00Z  INFO RouteTile daemon 启动中...\n");
+        std::fs::write(&path, &ok_append).unwrap();
+        assert!(failure_reason_in_log(&path, offset_after_old).is_none());
+
+        // 本次启动后真的写入了新 Error：应该抓到真实原因
+        let offset_before_err = ok_append.len() as u64;
+        let with_err = format!(
+            "{ok_append}\u{1b}[32m INFO\u{1b}[0m RouteTile daemon 启动中...\nError: 初始化 BPF 管理器失败\n\n\
+             Caused by:\n    0: 加载 BPF 程序失败\n    1: map error: Invalid argument\n"
+        );
+        std::fs::write(&path, &with_err).unwrap();
+        let reason = failure_reason_in_log(&path, offset_before_err).expect("应该找到原因");
         assert!(reason.contains("初始化 BPF 管理器失败"), "实际: {reason}");
         assert!(reason.contains("加载 BPF 程序失败"), "实际: {reason}");
 
-        // 日志比授权时刻旧：不能拿上一次的错误冒充这次
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        assert!(failure_reason_in_log(&path, later).is_none());
-
-        // 日志里没有 Error：不该瞎报
-        std::fs::write(&path, "INFO 一切正常\n").unwrap();
-        assert!(failure_reason_in_log(&path, since).is_none());
+        // 本次新写下的授权拒绝应翻译成简明中文
+        let offset_before_auth = with_err.len() as u64;
+        let with_auth_err = format!(
+            "{with_err}Error executing command as another user: Not authorized\nThis incident has been reported.\n"
+        );
+        std::fs::write(&path, &with_auth_err).unwrap();
+        assert_eq!(
+            failure_reason_in_log(&path, offset_before_auth).as_deref(),
+            Some("未通过管理员密码授权")
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

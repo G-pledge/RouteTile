@@ -121,19 +121,14 @@ fn parse_event(buf: &BytesMut) -> Option<ConnectionInfo> {
     let port = u16::from_be_bytes([buf[8], buf[9]]);
     let protocol = buf[10];
 
-    // 把 IP 地址转成字符串
-    let destination = format!(
-        "{}.{}.{}.{}",
-        (addr >> 24) & 0xFF,
-        (addr >> 16) & 0xFF,
-        (addr >> 8) & 0xFF,
-        addr & 0xFF
-    );
+    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(addr));
+    let destination = ip.to_string();
 
     let info = crate::proc_lookup::process_info(pid);
 
     Some(ConnectionInfo {
         destination,
+        ip: Some(ip),
         port,
         pid,
         process: info.as_ref().map(|info| info.name.clone()),
