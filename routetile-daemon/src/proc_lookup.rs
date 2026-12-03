@@ -34,16 +34,20 @@ fn remember_pid(pid: u32) {
     }
 }
 
-/// 进程的展示信息。
+/// 进程的展示与匹配信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
     /// 进程名（`/proc/<pid>/comm`，最多 15 个字符）
     pub name: String,
     /// 可执行文件全路径（`/proc/<pid>/exe`，没有权限时是 None）
     pub exe: Option<String>,
+    /// 父进程/祖先命令链（如 git、zsh、konsole），遇到桌面会话根进程时停止
+    pub ancestors: Vec<String>,
 }
 
-/// 读进程名和可执行文件路径。
+const MAX_ANCESTOR_DEPTH: usize = 8;
+
+/// 读进程名、可执行文件路径以及父进程/祖先命令链。
 pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .ok()?
@@ -58,7 +62,97 @@ pub fn process_info(pid: u32) -> Option<ProcessInfo> {
         .ok()
         .map(|path| path.display().to_string());
 
-    Some(ProcessInfo { name, exe })
+    let ancestors = process_ancestors(pid);
+
+    Some(ProcessInfo {
+        name,
+        exe,
+        ancestors,
+    })
+}
+
+/// 向上采集父进程链（例如 `git-remote-https -> git -> zsh -> konsole`），
+/// 遇到系统/桌面根进程（如 `systemd`、`plasmashell`）即停止，避免桌面应用误继承桌面外壳。
+pub fn process_ancestors(pid: u32) -> Vec<String> {
+    let mut ancestors = Vec::new();
+    let mut visited = vec![pid];
+    let mut current = pid;
+
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(ppid) = parent_pid(current) else {
+            break;
+        };
+        if ppid <= 1 || visited.contains(&ppid) {
+            break;
+        }
+        visited.push(ppid);
+
+        let Ok(raw_comm) = std::fs::read_to_string(format!("/proc/{ppid}/comm")) else {
+            break;
+        };
+        let comm = raw_comm.trim();
+        if comm.is_empty() || is_session_root(comm) {
+            break;
+        }
+
+        let exe = std::fs::read_link(format!("/proc/{ppid}/exe"))
+            .ok()
+            .map(|p| p.display().to_string());
+
+        match exe {
+            Some(path) => {
+                let clean = path.trim_end_matches(" (deleted)").to_string();
+                let base = clean.rsplit('/').next().unwrap_or(&clean);
+                if !base.eq_ignore_ascii_case(comm) && !ancestors.iter().any(|a| a == comm) {
+                    ancestors.push(comm.to_string());
+                }
+                if !clean.is_empty() && !ancestors.iter().any(|a| a == &clean) {
+                    ancestors.push(clean);
+                }
+            }
+            None => {
+                if !ancestors.iter().any(|a| a == comm) {
+                    ancestors.push(comm.to_string());
+                }
+            }
+        }
+
+        current = ppid;
+    }
+
+    ancestors
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_ppid_from_stat(&stat)
+}
+
+fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
+    // `/proc/<pid>/stat` 格式：`<pid> (<comm>) <state> <ppid> ...`
+    // comm 本身可能含空格或括号，必须从右往左找最后一个 `)`。
+    let after_comm = stat.rfind(')')?;
+    let mut fields = stat[after_comm + 1..].split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+fn is_session_root(comm: &str) -> bool {
+    matches!(
+        comm,
+        "systemd"
+            | "init"
+            | "plasmashell"
+            | "kwin_wayland"
+            | "kwin_x11"
+            | "gnome-shell"
+            | "sddm"
+            | "gdm"
+            | "gdm-session-wor"
+            | "lightdm"
+            | "dbus-daemon"
+            | "dbus-broker"
+    )
 }
 
 /// 找出持有这条 TCP 连接的进程，按本地和远端 IP、端口匹配 socket。
@@ -569,5 +663,44 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn stat_含空格括号的进程名也能正确解析父进程号() {
+        let line = "4242 (Web Content (1)) S 1024 4242 4242 0 -1";
+        assert_eq!(parse_ppid_from_stat(line), Some(1024));
+    }
+
+    #[test]
+    fn 能沿父进程链查到启动它的上级命令() {
+        let mut sh = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("python3 -c 'import os,time; print(os.getpid(), flush=True); time.sleep(5)'; true")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("起不了 sh 子进程");
+
+        let mut buf = [0u8; 32];
+        let mut out = sh.stdout.take().unwrap();
+        let n = out.read(&mut buf).expect("读不到孙进程 pid");
+        let grandchild_pid: u32 = String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse()
+            .expect("解析孙进程 pid 失败");
+
+        let info = process_info(grandchild_pid).expect("读不到孙进程信息");
+        assert!(
+            info.ancestors
+                .iter()
+                .any(|a| a.ends_with("/sh") || a.ends_with("/bash") || a.ends_with("/dash") || a == "sh"),
+            "祖先链里应该包含上级 shell，实际: {:?}",
+            info.ancestors
+        );
+
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &grandchild_pid.to_string()])
+            .status();
+        let _ = sh.kill();
+        let _ = sh.wait();
     }
 }

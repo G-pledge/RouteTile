@@ -19,6 +19,10 @@ pub struct ConnectionInfo {
     /// 源程序的可执行文件全路径（/proc/<pid>/exe）
     #[serde(default)]
     pub exe: Option<String>,
+    /// 父进程/祖先进程链（如终端 konsole -> zsh -> git -> git-remote-https），
+    /// 让「程序」规则既能按具体命令匹配，也能按终端/父命令一并管住子命令。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<String>,
     /// 协议类型
     pub protocol: Protocol,
 }

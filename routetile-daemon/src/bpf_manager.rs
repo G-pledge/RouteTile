@@ -125,14 +125,19 @@ fn parse_event(buf: &BytesMut) -> Option<ConnectionInfo> {
     let destination = ip.to_string();
 
     let info = crate::proc_lookup::process_info(pid);
+    let (process, exe, ancestors) = match info {
+        Some(info) => (Some(info.name), info.exe, info.ancestors),
+        None => (None, None, Vec::new()),
+    };
 
     Some(ConnectionInfo {
         destination,
         ip: Some(ip),
         port,
         pid,
-        process: info.as_ref().map(|info| info.name.clone()),
-        exe: info.and_then(|info| info.exe),
+        process,
+        exe,
+        ancestors,
         protocol: if protocol == 6 {
             Protocol::Tcp
         } else {

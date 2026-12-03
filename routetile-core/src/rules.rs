@@ -160,7 +160,7 @@ impl RuleEngine {
     }
 }
 
-/// 进程条件：进程名、程序文件名、程序全路径，任一命中即可。
+/// 进程/命令条件：当前进程名、当前程序路径/文件名，或父进程/祖先命令链（如终端或父命令），任一命中即可。
 fn process_matches(pattern: &str, conn: &ConnectionInfo) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
@@ -173,17 +173,22 @@ fn process_matches(pattern: &str, conn: &ConnectionInfo) -> bool {
         }
     }
 
-    let Some(exe) = &conn.exe else {
-        return false;
-    };
-
-    // 全路径
-    if wildcard_match(pattern, exe) {
-        return true;
+    if let Some(exe) = &conn.exe {
+        if match_name_or_path(pattern, exe) {
+            return true;
+        }
     }
 
-    // 只写文件名的情况（更常见）：chrome 应该命中 /usr/lib/chrome/chrome
-    let file_name = exe.rsplit('/').next().unwrap_or(exe);
+    conn.ancestors
+        .iter()
+        .any(|ancestor| match_name_or_path(pattern, ancestor))
+}
+
+fn match_name_or_path(pattern: &str, value: &str) -> bool {
+    if wildcard_match(pattern, value) {
+        return true;
+    }
+    let file_name = value.rsplit('/').next().unwrap_or(value);
     wildcard_match(pattern, file_name)
 }
 
@@ -246,6 +251,7 @@ mod tests {
             pid: 100,
             process: Some("chrome".into()),
             exe: Some("/opt/google/chrome/chrome".into()),
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         assert!(engine.match_connection(&conn).rule_name.is_some());
@@ -263,6 +269,76 @@ mod tests {
         conn.process = None;
         conn.exe = None;
         assert!(engine.match_connection(&conn).rule_name.is_none());
+    }
+
+    #[test]
+    fn 程序条件能匹配父命令和终端祖先链() {
+        let engine = RuleEngine::new(crate::config::Config {
+            proxies: vec![],
+            rules: vec![
+                Rule {
+                    name: Some("按父命令".into()),
+                    matches: vec![MatchPattern::Process("git".into())],
+                    action: RuleAction::Simple("Direct".into()),
+                },
+                Rule {
+                    name: Some("按终端".into()),
+                    matches: vec![MatchPattern::Process("konsole".into())],
+                    action: RuleAction::Simple("Direct".into()),
+                },
+            ],
+            default_action: ProxyAction::Reject,
+            ..Default::default()
+        });
+
+        // git 触发子进程 git-remote-https 发起网络请求，应命中按父命令规则
+        let git_child = ConnectionInfo {
+            destination: "github.com".into(),
+            ip: None,
+            port: 443,
+            pid: 200,
+            process: Some("git-remote-http".into()),
+            exe: Some("/usr/lib/git-core/git-remote-https".into()),
+            ancestors: vec![
+                "/usr/bin/git".into(),
+                "/usr/bin/zsh".into(),
+                "/usr/bin/konsole".into(),
+            ],
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            engine.match_connection(&git_child).rule_name.as_deref(),
+            Some("按父命令")
+        );
+
+        // 终端里执行 curl，应命中按终端规则
+        let terminal_curl = ConnectionInfo {
+            destination: "ip.sb".into(),
+            ip: None,
+            port: 443,
+            pid: 201,
+            process: Some("curl".into()),
+            exe: Some("/usr/bin/curl".into()),
+            ancestors: vec!["/usr/bin/zsh".into(), "/usr/bin/konsole".into()],
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            engine.match_connection(&terminal_curl).rule_name.as_deref(),
+            Some("按终端")
+        );
+
+        // 桌面直接启动的浏览器没有终端祖先，不应误命中
+        let desktop_browser = ConnectionInfo {
+            destination: "ip.sb".into(),
+            ip: None,
+            port: 443,
+            pid: 202,
+            process: Some("chrome".into()),
+            exe: Some("/opt/google/chrome/chrome".into()),
+            ancestors: Vec::new(),
+            protocol: Protocol::Tcp,
+        };
+        assert!(engine.match_connection(&desktop_browser).rule_name.is_none());
     }
 
     #[test]
@@ -295,6 +371,7 @@ mod tests {
             pid: 1,
             process: None,
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         assert!(engine.match_connection(&conn).rule_name.is_some());
@@ -325,6 +402,7 @@ mod tests {
             pid: 1234,
             process: None,
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         let result = engine.match_connection(&conn1);
@@ -338,6 +416,7 @@ mod tests {
             pid: 1234,
             process: None,
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         let result = engine.match_connection(&conn2);
@@ -351,6 +430,7 @@ mod tests {
             pid: 1234,
             process: None,
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         let result = engine.match_connection(&conn3);
@@ -382,6 +462,7 @@ mod tests {
             pid: 1234,
             process: None,
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         let result = engine.match_connection(&conn1);
@@ -395,6 +476,7 @@ mod tests {
             pid: 1234,
             process: None,
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         assert!(matches!(engine.match_connection(&conn_sniffed).action, ProxyAction::Direct));
@@ -407,6 +489,7 @@ mod tests {
             pid: 1234,
             process: None,
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
         let result = engine.match_connection(&conn2);
@@ -449,6 +532,7 @@ mod tests {
             pid: 1,
             process: Some(proc_name.into()),
             exe: None,
+            ancestors: Vec::new(),
             protocol: Protocol::Tcp,
         };
 

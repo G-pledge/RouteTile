@@ -308,7 +308,7 @@ impl UdpRelay {
         // 2. 在阻塞线程池里反查归属进程，避免阻塞 Tokio 异步转发线程
         let intercept = self.intercept;
         let cgroup = self.cgroup.clone();
-        let (pid, process, exe) = tokio::task::spawn_blocking(move || {
+        let (pid, process, exe, ancestors) = tokio::task::spawn_blocking(move || {
             let owner = match intercept {
                 InterceptScope::Cgroup => {
                     let candidates = proc_lookup::cgroup_pids(&cgroup);
@@ -319,12 +319,12 @@ impl UdpRelay {
                 }
             };
             match owner.and_then(proc_lookup::process_info) {
-                Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe),
-                None => (0, None, None),
+                Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe, info.ancestors),
+                None => (0, None, None, Vec::new()),
             }
         })
         .await
-        .unwrap_or((0, None, None));
+        .unwrap_or((0, None, None, Vec::new()));
 
         let conn = ConnectionInfo {
             destination: display_host.clone(),
@@ -333,6 +333,7 @@ impl UdpRelay {
             pid,
             process,
             exe,
+            ancestors,
             protocol: Protocol::Udp,
         };
 

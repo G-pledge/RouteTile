@@ -54,7 +54,10 @@ pub fn main() -> iced::Result {
         }
     }
 
-    let scale = dpi::detect_scale();
+    let display = dpi::detect_display();
+    let scale = display.scale;
+    let (init_w, init_h) = display.initial_logical_size();
+    let (min_w, min_h) = display.min_logical_size();
 
     App::run(Settings {
         fonts: vec![std::borrow::Cow::Borrowed(include_bytes!(
@@ -63,15 +66,15 @@ pub fn main() -> iced::Result {
         default_font: PIXEL,
         default_text_size: Pixels(DEV_TEXT / scale),
         window: iced::window::Settings {
-            // 窗口尺寸也按设备像素给，保证内部布局能落在整像素网格上
-            size: Size::new(1280.0 / scale, 820.0 / scale),
+            size: Size::new(init_w, init_h),
+            min_size: Some(Size::new(min_w, min_h)),
             icon: logo::window_icon(),
             platform_specific: iced::window::settings::PlatformSpecific {
                 application_id: "routetile".to_string(),
             },
             ..Default::default()
         },
-        flags: scale,
+        flags: (scale, init_w * scale, init_h * scale),
         ..Default::default()
     })
 }
@@ -135,6 +138,9 @@ enum Message {
     ConnFilterSet(ConnFilter),
     ClearConnections,
     ClearConnectionsDone(Result<String, String>),
+
+    // 窗口实时缩放（逻辑宽高）
+    WindowResized(u32, u32),
 }
 
 /// 连接记录表快捷筛选。
@@ -356,7 +362,7 @@ impl MatchKind {
 
     fn label(self) -> &'static str {
         match self {
-            MatchKind::Process => "程序",
+            MatchKind::Process => "程序/命令",
             MatchKind::Domain => "精确域名",
             MatchKind::DomainSuffix => "域名后缀",
             MatchKind::DomainKeyword => "域名关键词",
@@ -369,7 +375,7 @@ impl MatchKind {
 
     fn hint(self) -> &'static str {
         match self {
-            MatchKind::Process => "chrome 或 */firefox",
+            MatchKind::Process => "chrome、curl、git、konsole（含子命令）",
             MatchKind::Domain => "example.com",
             MatchKind::DomainSuffix => "github.com",
             MatchKind::DomainKeyword => "ads",
@@ -579,6 +585,9 @@ impl Tab {
 
 struct App {
     scale: f32,
+    /// 当前窗口实时宽高（设备像素），驱动响应式折行与弹窗自适应
+    win_width: f32,
+    win_height: f32,
     tab: Tab,
     status: Status,
     config: Option<Config>,
@@ -629,12 +638,14 @@ impl Application for App {
     type Executor = iced::executor::Default;
     type Message = Message;
     type Theme = Pixel;
-    type Flags = f32;
+    type Flags = (f32, f32, f32);
 
-    fn new(scale: f32) -> (Self, Command<Message>) {
+    fn new((scale, win_width, win_height): Self::Flags) -> (Self, Command<Message>) {
         (
             Self {
                 scale,
+                win_width,
+                win_height,
                 tab: initial_tab(),
                 status: Status::default(),
                 config: None,
@@ -1393,36 +1404,49 @@ impl Application for App {
                     self.notice = Some((format!("清空连接记录失败：{}", err), TextKind::Red));
                 }
             },
+            Message::WindowResized(width, height) => {
+                self.win_width = width as f32 * self.scale;
+                self.win_height = height as f32 * self.scale;
+            }
         }
 
         Command::none()
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::none()
+        iced::event::listen_with(|event, _status| match event {
+            iced::Event::Window(_, iced::window::Event::Resized { width, height }) => {
+                Some(Message::WindowResized(width, height))
+            }
+            _ => None,
+        })
     }
 
     fn view(&self) -> El<'_> {
         let p = |n: f32| self.dev(n);
 
-        let header = container(
-            row![
-                iced::widget::Image::new(logo::header_image_handle())
-                    .width(Length::Fixed(p(36.0)))
-                    .height(Length::Fixed(p(36.0)))
-                    .filter_method(iced::widget::image::FilterMethod::Nearest),
-                Space::with_width(Length::Fixed(p(10.0))),
-                text("ROUTETILE").size(p(DEV_BIG)).style(TextKind::Gold),
-                Space::with_width(Length::Fixed(p(16.0))),
-                text("进程级网络代理").size(p(DEV_TEXT)).style(TextKind::Muted),
-                Space::with_width(Length::Fill),
-                self.status_lamp(),
-            ]
-            .align_items(iced::Alignment::Center),
-        )
-        .style(PanelKind::Header)
-        .padding([p(8.0), p(12.0)])
-        .width(Length::Fill);
+        let mut header_row = row![
+            iced::widget::Image::new(logo::header_image_handle())
+                .width(Length::Fixed(p(36.0)))
+                .height(Length::Fixed(p(36.0)))
+                .filter_method(iced::widget::image::FilterMethod::Nearest),
+            Space::with_width(Length::Fixed(p(10.0))),
+            text("ROUTETILE").size(p(DEV_BIG)).style(TextKind::Gold),
+        ]
+        .align_items(iced::Alignment::Center);
+        if self.win_width >= 920.0 {
+            header_row = header_row
+                .push(Space::with_width(Length::Fixed(p(16.0))))
+                .push(text("进程级网络代理").size(p(DEV_TEXT)).style(TextKind::Muted));
+        }
+        header_row = header_row
+            .push(Space::with_width(Length::Fill))
+            .push(self.status_lamp());
+
+        let header = container(header_row)
+            .style(PanelKind::Header)
+            .padding([p(8.0), p(12.0)])
+            .width(Length::Fill);
 
         // 操作按钮挪到菜单栏右边：图标 + 悬浮提示
         let actions = row![
@@ -1509,24 +1533,25 @@ impl Application for App {
             .into()
         };
 
-        let footer = container(
-            row![
-                text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .size(p(DEV_TEXT))
-                    .style(TextKind::Muted),
-                Space::with_width(Length::Fixed(p(8.0))),
-                text("·").size(p(DEV_TEXT)).style(TextKind::Muted),
-                Space::with_width(Length::Fixed(p(8.0))),
-                text(self.socket_path.clone())
-                    .size(p(DEV_TEXT))
-                    .style(TextKind::Muted),
-                Space::with_width(Length::Fill),
-            ]
-            .align_items(iced::Alignment::Center),
-        )
-        .style(PanelKind::Status)
-        .padding([p(6.0), p(12.0)])
-        .width(Length::Fill);
+        let mut footer_row = row![
+            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .size(p(DEV_TEXT))
+                .style(TextKind::Muted),
+        ]
+        .align_items(iced::Alignment::Center);
+        if self.win_width >= 820.0 {
+            footer_row = footer_row
+                .push(Space::with_width(Length::Fixed(p(8.0))))
+                .push(text("·").size(p(DEV_TEXT)).style(TextKind::Muted))
+                .push(Space::with_width(Length::Fixed(p(8.0))))
+                .push(text(self.socket_path.clone()).size(p(DEV_TEXT)).style(TextKind::Muted));
+        }
+        footer_row = footer_row.push(Space::with_width(Length::Fill));
+
+        let footer = container(footer_row)
+            .style(PanelKind::Status)
+            .padding([p(6.0), p(12.0)])
+            .width(Length::Fill);
 
         column![
             header,
@@ -1569,16 +1594,19 @@ impl App {
         n / self.scale
     }
 
-    /// 把表单包成弹窗：背后一层遮罩，中间一个带投影的对话框。
+    /// 把表单包成弹窗：背后一层遮罩，中间一个带投影的对话框（随窗口大小自适应）。
     fn modal<'a>(&'a self, card: El<'a>) -> El<'a> {
         let size = self.dev(DEV_TEXT);
+        let max_modal_w = (self.win_width - 48.0).max(360.0);
+        let modal_w = (self.win_width * 0.80).clamp(480.0, 1120.0).min(max_modal_w);
+        let modal_h = (self.win_height * 0.80).clamp(360.0, 920.0);
 
         container(
             container(scrollable(card).height(Length::Shrink))
                 .style(PanelKind::Modal)
                 .padding(size * 0.8)
-                .width(Length::Fixed(self.dev(900.0)))
-                .max_height(self.dev(680.0)),
+                .width(Length::Fixed(self.dev(modal_w)))
+                .max_height(self.dev(modal_h)),
         )
         .style(PanelKind::Backdrop)
         .width(Length::Fill)
@@ -1620,7 +1648,7 @@ impl App {
         let rule_count = self.config.as_ref().map_or(0, |c| c.rules.len());
 
 
-        let mut body = column![
+        let stats_section: El = if self.win_width >= 1160.0 {
             row![
                 self.stat_block(
                     "守护进程",
@@ -1651,9 +1679,50 @@ impl App {
                 self.stat_block("规则数", &rule_count.to_string(), TextKind::Muted),
                 Space::with_width(Length::Fixed(p(8.0))),
                 self.stat_block("代理数", &proxy_count.to_string(), TextKind::Muted),
-            ],
-            Space::with_height(Length::Fixed(p(8.0))),
+            ]
+            .into()
+        } else {
+            column![
+                row![
+                    self.stat_block(
+                        "守护进程",
+                        if running { "运行中" } else { "已停止" },
+                        if running { TextKind::Green } else { TextKind::Red },
+                    ),
+                    Space::with_width(Length::Fixed(p(8.0))),
+                    self.stat_block(
+                        "已处理",
+                        &self.status.processed.to_string(),
+                        TextKind::Gold,
+                    ),
+                    Space::with_width(Length::Fixed(p(8.0))),
+                    self.stat_block(
+                        "命中代理",
+                        &self.status.proxied.to_string(),
+                        TextKind::Cyan,
+                    ),
+                    Space::with_width(Length::Fixed(p(8.0))),
+                    self.stat_block("直连", &self.status.direct.to_string(), TextKind::Green),
+                ],
+                Space::with_height(Length::Fixed(p(8.0))),
+                row![
+                    self.stat_block(
+                        "拒绝",
+                        &self.status.rejected.to_string(),
+                        if self.status.rejected > 0 { TextKind::Red } else { TextKind::Muted },
+                    ),
+                    Space::with_width(Length::Fixed(p(8.0))),
+                    self.stat_block("规则数", &rule_count.to_string(), TextKind::Muted),
+                    Space::with_width(Length::Fixed(p(8.0))),
+                    self.stat_block("代理数", &proxy_count.to_string(), TextKind::Muted),
+                ],
+            ]
+            .into()
+        };
 
+        let mut body = column![
+            stats_section,
+            Space::with_height(Length::Fixed(p(8.0))),
         ];
 
         if let Some((message, kind)) = &self.notice {
@@ -1788,28 +1857,57 @@ impl App {
             ]
             .align_items(iced::Alignment::Center),
             Space::with_height(Length::Fixed(p(8.0))),
-            // 高度必须给死：弹窗里是「跟着内容缩」，再写 Fill 会缩成 0，
-            // 结果框自己没画出来，内容却溢出到框外面去
-            scrollable(lines).height(Length::Fixed(p(420.0))),
+            // 高度随当前窗口自适应，既不会缩成 0，也不在小屏上顶出窗口
+            scrollable(lines).height(Length::Fixed(p((self.win_height * 0.56).clamp(240.0, 740.0)))),
         ])
         .style(PanelKind::Accent)
         .padding(size * 0.8)
         .into()
     }
 
-    /// 仪表盘下半块：连接记录表，显示路由选择及实际连接状态。
+    /// 仪表盘下半块：连接记录表，显示路由选择及实际连接状态（支持上下+左右完整滚动，不截断字段）。
     fn dashboard_conn_panel(&self, height: Length) -> El<'_> {
         let p = |n: f32| self.dev(n);
         let size = p(DEV_TEXT);
+        let gap = p(10.0);
+
+        let filtered: Vec<&ConnectionRecord> = self
+            .connections
+            .iter()
+            .rev()
+            .filter(|r| record_matches_filter(r, self.conn_filter, &self.conn_search))
+            .collect();
+
+        // 等宽点阵字体下按当前展示内容动态算列宽，保证目标、程序名、规则名全量显示不被截断，
+        // 超出窗口宽度时自动出现底部横向滚动条，左右滑动表头和内容同步移动。
+        let mut target_dev = 360.0_f32;
+        let mut process_dev = 160.0_f32;
+        let mut rule_dev = 140.0_f32;
+        for record in &filtered {
+            let target_str = format!("{}:{}", record.info.destination, record.info.port);
+            target_dev = target_dev.max(mono_width_dev(&target_str, DEV_TEXT) + 18.0);
+            let proc_str = record.info.process.as_deref().unwrap_or("?");
+            process_dev = process_dev.max(mono_width_dev(proc_str, DEV_TEXT) + 18.0);
+            let rule_str = record.rule_name.as_deref().unwrap_or("默认");
+            rule_dev = rule_dev.max(mono_width_dev(rule_str, DEV_TEXT) + 18.0);
+        }
+
+        // 宽屏下让「目标」列自然铺满剩余空间，避免右边留大片空白；内容更宽时照常触发横向滚动
+        let other_cols_dev = 110.0 + 56.0 + process_dev + rule_dev + 72.0 + 110.0 + 18.0 + 6.0 * 10.0 + 64.0;
+        let available_target_dev = (self.win_width - other_cols_dev).max(360.0);
+        target_dev = target_dev.max(available_target_dev);
+
         let time_col = p(110.0);
         let proto_col = p(56.0);
-        let process_col = p(144.0);
-        let rule_col = p(180.0);
+        let target_col = p(target_dev);
+        let process_col = p(process_dev);
+        let rule_col = p(rule_dev);
         let action_col = p(72.0);
         let status_col = p(110.0);
-        let gap = p(8.0);
+        // 尾部留出纵向滚动条余量，防止最右侧状态列被滚动条压住
+        let right_pad = p(18.0);
 
-        // 表头跟下面每行共用同样的列宽；它放在滚动区外面，滚的时候不会跟着跑
+        // 表头与数据行放进同一个双向滚动容器，左右滑动时列头与内容严格对齐
         let header = row![
             container(text("时间").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(time_col)),
@@ -1817,7 +1915,8 @@ impl App {
             container(text("协议").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(proto_col)),
             Space::with_width(Length::Fixed(gap)),
-            text("目标").size(size).style(TextKind::Muted).width(Length::Fill),
+            container(text("目标").size(size).style(TextKind::Muted))
+                .width(Length::Fixed(target_col)),
             Space::with_width(Length::Fixed(gap)),
             container(text("程序").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(process_col)),
@@ -1830,15 +1929,9 @@ impl App {
             Space::with_width(Length::Fixed(gap)),
             container(text("状态").size(size).style(TextKind::Muted))
                 .width(Length::Fixed(status_col)),
+            Space::with_width(Length::Fixed(right_pad)),
         ]
         .align_items(iced::Alignment::Center);
-
-        let filtered: Vec<&ConnectionRecord> = self
-            .connections
-            .iter()
-            .rev()
-            .filter(|r| record_matches_filter(r, self.conn_filter, &self.conn_search))
-            .collect();
 
         let mut rows = column![];
 
@@ -1934,21 +2027,14 @@ impl App {
                         container(text(proto_label).size(size).style(proto_kind))
                             .width(Length::Fixed(proto_col)),
                         Space::with_width(Length::Fixed(gap)),
-                        text(target).size(size).style(TextKind::Gold).width(Length::Fill),
+                        container(text(target).size(size).style(TextKind::Gold))
+                            .width(Length::Fixed(target_col)),
                         Space::with_width(Length::Fixed(gap)),
-                        container(
-                            text(clip(&process, 8))
-                                .size(size)
-                                .style(TextKind::Muted)
-                        )
-                        .width(Length::Fixed(process_col)),
+                        container(text(process).size(size).style(TextKind::Muted))
+                            .width(Length::Fixed(process_col)),
                         Space::with_width(Length::Fixed(gap)),
-                        container(
-                            text(clip(&rule, 6))
-                                .size(size)
-                                .style(TextKind::Muted)
-                        )
-                        .width(Length::Fixed(rule_col)),
+                        container(text(rule).size(size).style(TextKind::Muted))
+                            .width(Length::Fixed(rule_col)),
                         Space::with_width(Length::Fixed(gap)),
                         container(
                             text(short_action(&record.action).to_string())
@@ -1958,6 +2044,7 @@ impl App {
                         .width(Length::Fixed(action_col)),
                         Space::with_width(Length::Fixed(gap)),
                         status_cell,
+                        Space::with_width(Length::Fixed(right_pad)),
                     ]
                     .align_items(iced::Alignment::Center),
                 );
@@ -1979,41 +2066,85 @@ impl App {
             format!("连接记录表（{}/{}）", filtered.len(), self.connections.len())
         };
 
-        let toolbar = row![
-            text(title).size(size).style(TextKind::Muted),
-            Space::with_width(Length::Fixed(p(10.0))),
-            text_input("筛选：程序 / 目标 / 规则", &self.conn_search)
-                .on_input(Message::ConnSearchChanged)
-                .size(size)
-                .padding([p(4.0), p(8.0)])
-                .width(Length::Fill),
-            Space::with_width(Length::Fixed(p(8.0))),
-            filter_btn("全部", ConnFilter::All),
-            Space::with_width(Length::Fixed(p(4.0))),
-            filter_btn("TCP", ConnFilter::Tcp),
-            Space::with_width(Length::Fixed(p(4.0))),
-            filter_btn("UDP", ConnFilter::Udp),
-            Space::with_width(Length::Fixed(p(4.0))),
-            filter_btn("仅失败", ConnFilter::Failed),
-            Space::with_width(Length::Fixed(p(8.0))),
-            pixel_button(
-                "清空",
-                ButtonKind::Danger,
-                (!self.connections.is_empty()).then_some(Message::ClearConnections),
-                size,
-            ),
-        ]
-        .align_items(iced::Alignment::Center);
-
-        container(
+        let toolbar: El = if self.win_width >= 1180.0 {
+            row![
+                text(title).size(size).style(TextKind::Muted),
+                Space::with_width(Length::Fixed(p(10.0))),
+                text_input("筛选：程序 / 目标 / 规则", &self.conn_search)
+                    .on_input(Message::ConnSearchChanged)
+                    .size(size)
+                    .padding([p(4.0), p(8.0)])
+                    .width(Length::Fill),
+                Space::with_width(Length::Fixed(p(8.0))),
+                filter_btn("全部", ConnFilter::All),
+                Space::with_width(Length::Fixed(p(4.0))),
+                filter_btn("TCP", ConnFilter::Tcp),
+                Space::with_width(Length::Fixed(p(4.0))),
+                filter_btn("UDP", ConnFilter::Udp),
+                Space::with_width(Length::Fixed(p(4.0))),
+                filter_btn("仅失败", ConnFilter::Failed),
+                Space::with_width(Length::Fixed(p(8.0))),
+                pixel_button(
+                    "清空",
+                    ButtonKind::Danger,
+                    (!self.connections.is_empty()).then_some(Message::ClearConnections),
+                    size,
+                ),
+            ]
+            .align_items(iced::Alignment::Center)
+            .into()
+        } else {
             column![
-                toolbar,
+                row![
+                    text(title).size(size).style(TextKind::Muted),
+                    Space::with_width(Length::Fixed(p(10.0))),
+                    text_input("筛选：程序 / 目标 / 规则", &self.conn_search)
+                        .on_input(Message::ConnSearchChanged)
+                        .size(size)
+                        .padding([p(4.0), p(8.0)])
+                        .width(Length::Fill),
+                ]
+                .align_items(iced::Alignment::Center),
                 Space::with_height(Length::Fixed(p(6.0))),
-                header,
-                Space::with_height(Length::Fixed(p(4.0))),
-                scrollable(rows).height(Length::Fill),
-            ],
-        )
+                row![
+                    filter_btn("全部", ConnFilter::All),
+                    Space::with_width(Length::Fixed(p(4.0))),
+                    filter_btn("TCP", ConnFilter::Tcp),
+                    Space::with_width(Length::Fixed(p(4.0))),
+                    filter_btn("UDP", ConnFilter::Udp),
+                    Space::with_width(Length::Fixed(p(4.0))),
+                    filter_btn("仅失败", ConnFilter::Failed),
+                    Space::with_width(Length::Fill),
+                    pixel_button(
+                        "清空",
+                        ButtonKind::Danger,
+                        (!self.connections.is_empty()).then_some(Message::ClearConnections),
+                        size,
+                    ),
+                ]
+                .align_items(iced::Alignment::Center),
+            ]
+            .into()
+        };
+
+        let table = scrollable(column![
+            header,
+            Space::with_height(Length::Fixed(p(4.0))),
+            rows,
+            Space::with_height(Length::Fixed(p(14.0))),
+        ])
+        .direction(iced::widget::scrollable::Direction::Both {
+            vertical: iced::widget::scrollable::Properties::new(),
+            horizontal: iced::widget::scrollable::Properties::new(),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        container(column![
+            toolbar,
+            Space::with_height(Length::Fixed(p(6.0))),
+            table,
+        ])
         .style(PanelKind::Inset)
         .padding(p(10.0))
         .width(Length::Fill)
@@ -2687,13 +2818,11 @@ fn short_action(action: &str) -> &'static str {
     }
 }
 
-/// 太长就截断，免得把后面的列挤歪。
-fn clip(text: &str, max_chars: usize) -> String {
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        out.push_str("..");
-    }
-    out
+/// 估算点阵等宽字体下的显示宽度（设备像素）：ASCII 半宽、中文等宽字符全宽。
+fn mono_width_dev(text: &str, font_dev: f32) -> f32 {
+    text.chars()
+        .map(|c| if c.is_ascii() { font_dev * 0.5 } else { font_dev })
+        .sum()
 }
 
 /// 正在运行的程序名，给规则表单点选用。
@@ -3066,7 +3195,7 @@ fn prefilled_rule_form() -> Option<RuleForm> {
                 let kind = match kind.trim() {
                     "精确域名" | "Domain" => MatchKind::Domain,
                     "域名关键词" | "DomainKeyword" => MatchKind::DomainKeyword,
-                    "程序" | "Process" => MatchKind::Process,
+                    "程序" | "程序/命令" | "命令" | "Process" => MatchKind::Process,
                     "主机通配" | "HostGlob" => MatchKind::HostGlob,
                     "网段" | "IpCidr" => MatchKind::IpCidr,
                     "端口" | "Port" => MatchKind::Port,
@@ -3263,7 +3392,13 @@ fn record_matches_filter(record: &ConnectionRecord, filter: ConnFilter, query: &
         .unwrap_or("默认")
         .to_ascii_lowercase();
 
-    dest.contains(&q) || proc_name.contains(&q) || rule_name.contains(&q)
+    let ancestor_hit = record
+        .info
+        .ancestors
+        .iter()
+        .any(|a| a.to_ascii_lowercase().contains(&q));
+
+    dest.contains(&q) || proc_name.contains(&q) || rule_name.contains(&q) || ancestor_hit
 }
 
 /// 同上，但路径可指定（便于测试）。
@@ -3741,6 +3876,7 @@ mod tests {
                     pid: 1,
                     process: Some(proc_name.into()),
                     exe: None,
+                    ancestors: Vec::new(),
                     protocol: proto,
                 },
                 rule_name: rule.map(str::to_string),

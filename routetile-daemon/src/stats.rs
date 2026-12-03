@@ -158,6 +158,7 @@ mod tests {
                 pid: 1,
                 process: None,
                 exe: None,
+                ancestors: Vec::new(),
                 protocol: routetile_core::Protocol::Tcp,
             },
             rule_name: None,
