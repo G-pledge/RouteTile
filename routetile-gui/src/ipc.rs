@@ -9,6 +9,7 @@ use tokio::net::UnixStream;
 pub struct Status {
     pub running: bool,
     /// 内核钩子观测到的连接数
+    #[allow(dead_code)]
     pub observed: u64,
     pub processed: u64,
     pub proxied: u64,
@@ -36,6 +37,8 @@ pub enum IpcMessage {
     },
     /// 查询最近连接记录
     ConnectionsRequest,
+    /// 清空最近连接记录
+    ClearConnections,
     /// 最近连接记录的响应
     ConnectionsResponse { conns: Vec<ConnectionRecord> },
     /// 连接事件通知
@@ -125,6 +128,22 @@ impl IpcClient {
         match response {
             IpcMessage::ConnectionsResponse { conns } => Ok(conns),
             IpcMessage::Response { message, .. } => anyhow::bail!("{}", message),
+            _ => anyhow::bail!("意外的响应类型"),
+        }
+    }
+
+    /// 清空守护进程缓存的最近连接记录
+    pub async fn clear_connections(&self) -> Result<String> {
+        let response = self.send_message(&IpcMessage::ClearConnections).await?;
+
+        match response {
+            IpcMessage::Response { success, message } => {
+                if success {
+                    Ok(message)
+                } else {
+                    anyhow::bail!("{}", message)
+                }
+            }
             _ => anyhow::bail!("意外的响应类型"),
         }
     }

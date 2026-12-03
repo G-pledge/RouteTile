@@ -7,14 +7,10 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 toml.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 ipnet.workspace = true
 tracing.workspace = true
 
-# 域名匹配用的前缀树
-trie-rs = "0.4"
-# 正则表达式（规则支持通配符）
-regex = "1.10"
+[dev-dependencies]
+serde_json.workspace = true

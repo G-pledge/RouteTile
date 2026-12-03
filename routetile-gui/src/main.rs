@@ -129,6 +129,22 @@ enum Message {
     PidInputChanged(String),
     AddToCgroup,
     AddToCgroupDone(Result<String, String>),
+
+    // 连接记录表筛选与清空
+    ConnSearchChanged(String),
+    ConnFilterSet(ConnFilter),
+    ClearConnections,
+    ClearConnectionsDone(Result<String, String>),
+}
+
+/// 连接记录表快捷筛选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ConnFilter {
+    #[default]
+    All,
+    Tcp,
+    Udp,
+    Failed,
 }
 
 /// 代理类型（表单里用，点一下切换）。
@@ -337,20 +353,6 @@ impl MatchKind {
         MatchKind::Port,
         MatchKind::PortRange,
     ];
-
-    /// 按钮上用的短标签：八个并排摆得下，靠输入框里的示例补足细节。
-    fn short_label(self) -> &'static str {
-        match self {
-            MatchKind::Process => "程序",
-            MatchKind::Domain => "域名",
-            MatchKind::DomainSuffix => "后缀",
-            MatchKind::DomainKeyword => "关键词",
-            MatchKind::HostGlob => "通配",
-            MatchKind::IpCidr => "网段",
-            MatchKind::Port => "端口",
-            MatchKind::PortRange => "端口段",
-        }
-    }
 
     fn label(self) -> &'static str {
         match self {
@@ -609,6 +611,10 @@ struct App {
     /// 正在运行的程序名（规则表单里点一下就填上）
     process_names: Vec<String>,
     connections: Vec<ConnectionRecord>,
+    /// 连接记录表关键词筛选（匹配程序名、目标地址或规则名）
+    conn_search: String,
+    /// 连接记录表快捷筛选（全部 / TCP / UDP / 仅失败）
+    conn_filter: ConnFilter,
     /// 全量日志弹窗开着没有
     logs_open: bool,
     /// 已经提醒过「守护进程是旧版本」了
@@ -650,6 +656,8 @@ impl Application for App {
                 pid_input: String::new(),
                 process_names: Vec::new(),
                 connections: Vec::new(),
+                conn_search: String::new(),
+                conn_filter: ConnFilter::All,
                 // 自测用：ROUTETILE_LOG=1 一进来就把日志弹窗打开，方便看排版
                 logs_open: std::env::var("ROUTETILE_LOG").is_ok(),
                 stale_daemon_noted: false,
@@ -1220,7 +1228,7 @@ impl Application for App {
                                 self.log("WM", "等了 30 秒仍未上线，可能授权被取消");
                                 self.notice = Some((
                                     format!(
-                                        "等了 10 秒还没上线：可能取消了密码框，也可能启动报错。原因看 {}",
+                                        "等了 30 秒还没上线：可能取消了密码框，也可能启动报错。原因看 {}",
                                         daemon_log_path().display()
                                     ),
                                     TextKind::Red,
@@ -1357,6 +1365,34 @@ impl Application for App {
                     self.connections = conns;
                 }
             }
+            Message::ConnSearchChanged(text) => {
+                self.conn_search = text;
+            }
+            Message::ConnFilterSet(filter) => {
+                self.conn_filter = filter;
+            }
+            Message::ClearConnections => {
+                self.connections.clear();
+                if self.status.running {
+                    let ipc = self.ipc.clone();
+                    return Command::perform(
+                        async move {
+                            ipc.clear_connections()
+                                .await
+                                .map_err(|e| format!("{}", e))
+                        },
+                        Message::ClearConnectionsDone,
+                    );
+                }
+            }
+            Message::ClearConnectionsDone(result) => match result {
+                Ok(msg) => {
+                    self.notice = Some((msg, TextKind::Green));
+                }
+                Err(err) => {
+                    self.notice = Some((format!("清空连接记录失败：{}", err), TextKind::Red));
+                }
+            },
         }
 
         Command::none()
@@ -1797,6 +1833,13 @@ impl App {
         ]
         .align_items(iced::Alignment::Center);
 
+        let filtered: Vec<&ConnectionRecord> = self
+            .connections
+            .iter()
+            .rev()
+            .filter(|r| record_matches_filter(r, self.conn_filter, &self.conn_search))
+            .collect();
+
         let mut rows = column![];
 
         if self.connections.is_empty() {
@@ -1809,8 +1852,14 @@ impl App {
                 .size(size)
                 .style(TextKind::Muted),
             );
+        } else if filtered.is_empty() {
+            rows = rows.push(
+                text("当前筛选条件下没有匹配的连接记录".to_string())
+                    .size(size)
+                    .style(TextKind::Muted),
+            );
         } else {
-            for record in self.connections.iter().rev() {
+            for record in &filtered {
                 let target = format!("{}:{}", record.info.destination, record.info.port);
                 let process = record
                     .info
@@ -1915,9 +1964,50 @@ impl App {
             }
         }
 
+        let filter_btn = |label: &'static str, kind: ConnFilter| {
+            let style = if self.conn_filter == kind {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
+            pixel_button(label, style, Some(Message::ConnFilterSet(kind)), size)
+        };
+
+        let title = if self.conn_filter == ConnFilter::All && self.conn_search.trim().is_empty() {
+            format!("连接记录表（{}）", self.connections.len())
+        } else {
+            format!("连接记录表（{}/{}）", filtered.len(), self.connections.len())
+        };
+
+        let toolbar = row![
+            text(title).size(size).style(TextKind::Muted),
+            Space::with_width(Length::Fixed(p(10.0))),
+            text_input("筛选：程序 / 目标 / 规则", &self.conn_search)
+                .on_input(Message::ConnSearchChanged)
+                .size(size)
+                .padding([p(4.0), p(8.0)])
+                .width(Length::Fill),
+            Space::with_width(Length::Fixed(p(8.0))),
+            filter_btn("全部", ConnFilter::All),
+            Space::with_width(Length::Fixed(p(4.0))),
+            filter_btn("TCP", ConnFilter::Tcp),
+            Space::with_width(Length::Fixed(p(4.0))),
+            filter_btn("UDP", ConnFilter::Udp),
+            Space::with_width(Length::Fixed(p(4.0))),
+            filter_btn("仅失败", ConnFilter::Failed),
+            Space::with_width(Length::Fixed(p(8.0))),
+            pixel_button(
+                "清空",
+                ButtonKind::Danger,
+                (!self.connections.is_empty()).then_some(Message::ClearConnections),
+                size,
+            ),
+        ]
+        .align_items(iced::Alignment::Center);
+
         container(
             column![
-                text("连接记录表").size(size).style(TextKind::Muted),
+                toolbar,
                 Space::with_height(Length::Fixed(p(6.0))),
                 header,
                 Space::with_height(Length::Fixed(p(4.0))),
@@ -3127,13 +3217,67 @@ fn last_failure_since_offset(offset: Option<u64>) -> Option<String> {
     failure_reason_in_log(&daemon_log_path(), offset?)
 }
 
+/// 守护进程日志轮转阈值（2 MB）：启动时超过该体积自动归档为 `daemon.log.1`。
+const MAX_DAEMON_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 日志超过上限时轮转为 `<path>.1`（覆盖旧备份），防止长期使用无限膨胀。
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let backup = PathBuf::from(format!("{}.1", path.display()));
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(path, &backup);
+}
+
+/// 判断连接记录是否命中当前界面筛选栏（协议/状态快捷项 + 关键词）。
+fn record_matches_filter(record: &ConnectionRecord, filter: ConnFilter, query: &str) -> bool {
+    let kind_ok = match filter {
+        ConnFilter::All => true,
+        ConnFilter::Tcp => record.info.protocol == Protocol::Tcp,
+        ConnFilter::Udp => record.info.protocol == Protocol::Udp,
+        ConnFilter::Failed => record.status == ConnectionStatus::Failed,
+    };
+    if !kind_ok {
+        return false;
+    }
+
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+
+    let dest = format!("{}:{}", record.info.destination, record.info.port).to_ascii_lowercase();
+    let proc_name = record
+        .info
+        .process
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let rule_name = record
+        .rule_name
+        .as_deref()
+        .unwrap_or("默认")
+        .to_ascii_lowercase();
+
+    dest.contains(&q) || proc_name.contains(&q) || rule_name.contains(&q)
+}
+
 /// 同上，但路径可指定（便于测试）。
 fn failure_reason_in_log(path: &Path, offset: u64) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
-    let start_pos = usize::try_from(offset).ok()?;
-    if bytes.len() <= start_pos {
+    let offset_usize = usize::try_from(offset).ok()?;
+    // 若启动前刚触发了日志轮转，新文件长度会小于旧偏移，此时从头扫描新文件即可
+    let start_pos = if bytes.len() < offset_usize {
+        0
+    } else if bytes.len() == offset_usize {
         return None;
-    }
+    } else {
+        offset_usize
+    };
 
     let text = String::from_utf8_lossy(&bytes[start_pos..]);
     let plain = strip_ansi(&text);
@@ -3233,6 +3377,7 @@ pub(crate) fn start_daemon_process(config_path: PathBuf) -> Result<(), String> {
     if let Some(dir) = log_path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了日志目录: {}", e))?;
     }
+    rotate_log_if_needed(&log_path, MAX_DAEMON_LOG_BYTES);
 
     let open_log = || {
         std::fs::OpenOptions::new()
@@ -3561,6 +3706,63 @@ mod tests {
         assert!(!path.with_extension("toml.tmp").exists(), "临时文件应该被改名掉");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn 超过阈值的日志会自动轮转为备份文件() {
+        let dir = std::env::temp_dir().join(format!("routetile-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.log");
+        let backup = dir.join("daemon.log.1");
+
+        // 未超阈值：不动
+        std::fs::write(&path, "small").unwrap();
+        rotate_log_if_needed(&path, 16);
+        assert!(path.exists());
+        assert!(!backup.exists());
+
+        // 超过阈值：轮转为 .1
+        std::fs::write(&path, "0123456789abcdef_extra").unwrap();
+        rotate_log_if_needed(&path, 16);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "0123456789abcdef_extra");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn 连接记录筛选按协议状态和关键词生效() {
+        let make = |proto: Protocol, dest: &str, proc_name: &str, rule: Option<&str>, st: ConnectionStatus| {
+            ConnectionRecord {
+                info: routetile_core::ConnectionInfo {
+                    destination: dest.into(),
+                    ip: None,
+                    port: 443,
+                    pid: 1,
+                    process: Some(proc_name.into()),
+                    exe: None,
+                    protocol: proto,
+                },
+                rule_name: rule.map(str::to_string),
+                action: "代理 Socks5".into(),
+                time: "12:00:00".into(),
+                status: st,
+                error: None,
+            }
+        };
+
+        let tcp_ok = make(Protocol::Tcp, "github.com", "chrome", Some("ceshi"), ConnectionStatus::Connected);
+        let udp_fail = make(Protocol::Udp, "8.8.8.8", "brave", None, ConnectionStatus::Failed);
+
+        assert!(record_matches_filter(&tcp_ok, ConnFilter::All, ""));
+        assert!(record_matches_filter(&tcp_ok, ConnFilter::Tcp, "chrome"));
+        assert!(!record_matches_filter(&tcp_ok, ConnFilter::Udp, ""));
+        assert!(!record_matches_filter(&tcp_ok, ConnFilter::Failed, ""));
+        assert!(record_matches_filter(&tcp_ok, ConnFilter::All, "ceshi"));
+
+        assert!(record_matches_filter(&udp_fail, ConnFilter::Udp, "brave"));
+        assert!(record_matches_filter(&udp_fail, ConnFilter::Failed, "8.8.8.8"));
+        assert!(record_matches_filter(&udp_fail, ConnFilter::All, "默认"));
     }
 
 }

@@ -1,4 +1,4 @@
-use crate::config::{Config, Rule, RuleAction};
+use crate::config::{Config, Rule};
 use crate::types::{ConnectionInfo, MatchPattern, ProxyAction};
 use std::net::IpAddr;
 use tracing::debug;
@@ -224,6 +224,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RuleAction;
     use crate::types::Protocol;
 
     #[test]

@@ -7,7 +7,7 @@
 //! 保证边框永远是整数个物理像素，不会被插值糊掉。
 
 use iced::widget::button;
-use iced::widget::container::{self, StyleSheet as _};
+use iced::widget::container;
 use iced::widget::overlay::menu;
 use iced::widget::{pick_list, rule, scrollable, text, text_input};
 use iced::{Background, Border, Color, Shadow, Vector};
@@ -101,6 +101,7 @@ pub enum ButtonKind {
     /// 危险操作（红色描边）
     Danger,
     /// 纯文字按钮样式
+    #[allow(dead_code)]
     Ghost,
 }
 

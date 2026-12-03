@@ -137,6 +137,12 @@ impl Recent {
             .map(|queue| queue.iter().map(|(_, record)| record.clone()).collect())
             .unwrap_or_default()
     }
+
+    pub fn clear(&self) {
+        if let Ok(mut queue) = self.inner.lock() {
+            queue.clear();
+        }
+    }
 }
 
 #[cfg(test)]

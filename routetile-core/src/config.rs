@@ -82,6 +82,7 @@ pub struct Rule {
 /// 规则动作（可以引用命名代理）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(non_snake_case)]
 pub enum RuleAction {
     Simple(String),  // "Direct" 或 "Reject"
     Proxy { Proxy: String },  // { Proxy = "proxy-name" }

@@ -29,6 +29,8 @@ pub enum IpcMessage {
     },
     /// 查询最近的连接记录
     ConnectionsRequest,
+    /// 清空最近的连接记录
+    ClearConnections,
     /// 最近连接记录的响应
     ConnectionsResponse { conns: Vec<ConnectionRecord> },
     /// 连接事件通知
@@ -168,6 +170,13 @@ impl IpcServer {
             IpcMessage::ConnectionsRequest => IpcMessage::ConnectionsResponse {
                 conns: self.recent.snapshot(),
             },
+            IpcMessage::ClearConnections => {
+                self.recent.clear();
+                IpcMessage::Response {
+                    success: true,
+                    message: "已清空连接记录".to_string(),
+                }
+            }
             IpcMessage::Shutdown => IpcMessage::Response {
                 success: true,
                 message: "守护进程正在退出，防火墙规则会一并清理".to_string(),
