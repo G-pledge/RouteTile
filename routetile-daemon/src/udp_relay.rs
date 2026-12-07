@@ -10,22 +10,20 @@
 //!    - 拒绝：丢弃报文并在短冷却期内抑制重复刷屏
 //! 5. 回包通过绑定原始目标地址且带 `IP_TRANSPARENT + SO_MARK` 的套接字原样送回客户端。
 
-use crate::dns_cache::{self, DnsCache};
+use crate::dns_cache;
 use crate::proc_lookup;
 use crate::proxy_handler::{self, Target};
-use crate::stats::{Recent, SharedStats};
+use crate::relay::RelayEnv;
 use anyhow::{Context, Result};
-use routetile_core::config::InterceptScope;
 use routetile_core::types::ConnectionInfo;
 use routetile_core::{
-    ConnectionRecord, ConnectionStatus, Protocol, ProxyAction, ProxyTarget, ProxyType, RuleEngine,
+    ConnectionRecord, ConnectionStatus, Protocol, ProxyAction, ProxyTarget, ProxyType,
 };
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::UdpSocket;
@@ -110,37 +108,26 @@ impl ReplyChannel {
     }
 }
 
+/// 单个 UDP 会话的元信息（避免转发函数参数过长）。
+#[derive(Clone, Copy)]
+struct SessionMeta {
+    key: SessionKey,
+    record_id: u64,
+    is_dns: bool,
+    idle_timeout: Duration,
+}
+
 /// 透明 UDP 中继主体。
 pub struct UdpRelay {
-    engine: Arc<RwLock<RuleEngine>>,
-    stats: SharedStats,
-    recent: Arc<Recent>,
-    dns_cache: Arc<DnsCache>,
-    port: u16,
-    cgroup: PathBuf,
-    intercept: InterceptScope,
+    env: RelayEnv,
     sessions: Mutex<HashMap<SessionKey, mpsc::Sender<Vec<u8>>>>,
     idle_timeout: Duration,
 }
 
 impl UdpRelay {
-    pub fn new(
-        engine: Arc<RwLock<RuleEngine>>,
-        stats: SharedStats,
-        recent: Arc<Recent>,
-        dns_cache: Arc<DnsCache>,
-        port: u16,
-        cgroup: PathBuf,
-        intercept: InterceptScope,
-    ) -> Self {
+    pub fn new(env: RelayEnv) -> Self {
         Self {
-            engine,
-            stats,
-            recent,
-            dns_cache,
-            port,
-            cgroup,
-            intercept,
+            env,
             sessions: Mutex::new(HashMap::new()),
             idle_timeout: SESSION_IDLE_TIMEOUT,
         }
@@ -149,13 +136,14 @@ impl UdpRelay {
     pub async fn run(self) -> Result<()> {
         let relay = Arc::new(self);
 
-        let v4 = bind_tproxy_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relay.port))
-            .with_context(|| format!("UDP 透明中继监听 127.0.0.1:{} 失败", relay.port))?;
-        info!("UDP 透明中继监听 127.0.0.1:{}", relay.port);
+        let v4 = bind_tproxy_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relay.env.port))
+            .with_context(|| format!("UDP 透明中继监听 127.0.0.1:{} 失败", relay.env.port))?;
+        info!("UDP 透明中继监听 127.0.0.1:{}", relay.env.port);
 
-        if let Ok(v6) = bind_tproxy_udp(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), relay.port))
+        if let Ok(v6) =
+            bind_tproxy_udp(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), relay.env.port))
         {
-            info!("UDP 透明中继监听 [::1]:{}", relay.port);
+            info!("UDP 透明中继监听 [::1]:{}", relay.env.port);
             let task_relay = Arc::clone(&relay);
             tokio::spawn(async move {
                 if let Err(err) = task_relay.recv_loop(v6).await {
@@ -282,7 +270,7 @@ impl UdpRelay {
             None
         };
         let cached_domain = if !is_dns {
-            self.dns_cache.lookup(key.orig_dst.ip())
+            self.env.dns_cache.lookup(key.orig_dst.ip())
         } else {
             None
         };
@@ -305,26 +293,15 @@ impl UdpRelay {
             proxy_handler::ip_target(key.orig_dst.ip(), key.orig_dst.port())
         };
 
-        // 2. 在阻塞线程池里反查归属进程，避免阻塞 Tokio 异步转发线程
-        let intercept = self.intercept;
-        let cgroup = self.cgroup.clone();
-        let (pid, process, exe, ancestors) = tokio::task::spawn_blocking(move || {
-            let owner = match intercept {
-                InterceptScope::Cgroup => {
-                    let candidates = proc_lookup::cgroup_pids(&cgroup);
-                    proc_lookup::owner_of_udp_connection(key.client, key.orig_dst, &candidates)
-                }
-                InterceptScope::All => {
-                    proc_lookup::owner_of_udp_connection_anywhere(key.client, key.orig_dst)
-                }
-            };
-            match owner.and_then(proc_lookup::process_info) {
-                Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe, info.ancestors),
-                None => (0, None, None, Vec::new()),
-            }
-        })
-        .await
-        .unwrap_or((0, None, None, Vec::new()));
+        // 2. 在阻塞线程池里反查归属进程
+        let (pid, process, exe, ancestors) = proc_lookup::lookup_owner_async(
+            Protocol::Udp,
+            Some(key.client),
+            key.orig_dst,
+            self.env.intercept,
+            self.env.cgroup.clone(),
+        )
+        .await;
 
         let conn = ConnectionInfo {
             destination: display_host.clone(),
@@ -338,7 +315,7 @@ impl UdpRelay {
         };
 
         // 3. 规则匹配
-        let rule_match = match self.engine.read() {
+        let rule_match = match self.env.engine.read() {
             Ok(engine) => engine.match_connection(&conn),
             Err(_) => {
                 warn!("规则引擎锁已损坏，丢弃 UDP 会话");
@@ -346,11 +323,11 @@ impl UdpRelay {
             }
         };
 
-        let action_text = describe(&rule_match.action);
-        let record_id = self.recent.push(ConnectionRecord {
+        let action_text = rule_match.action.describe();
+        let record_id = self.env.recent.push(ConnectionRecord {
             info: conn,
             rule_name: rule_match.rule_name.clone(),
-            action: action_text.clone(),
+            action: action_text,
             time: crate::stats::now_hms(),
             status: if matches!(rule_match.action, ProxyAction::Reject) {
                 ConnectionStatus::Rejected
@@ -360,38 +337,34 @@ impl UdpRelay {
             error: None,
         });
 
-        let idle_timeout = if is_dns {
-            self.idle_timeout.min(DNS_IDLE_TIMEOUT)
-        } else {
-            self.idle_timeout
+        let meta = SessionMeta {
+            key,
+            record_id,
+            is_dns,
+            idle_timeout: if is_dns {
+                self.idle_timeout.min(DNS_IDLE_TIMEOUT)
+            } else {
+                self.idle_timeout
+            },
         };
 
         match rule_match.action {
             ProxyAction::Reject => {
-                self.stats.record_processed();
-                self.stats.record_rejected();
+                self.env.stats.record_processed();
+                self.env.stats.record_rejected();
                 info!("拒绝 UDP {}:{}", display_host, key.orig_dst.port());
                 // 短暂保留会话吸收客户端重试包，避免连接记录表被同一目标刷屏
                 drain_briefly(&mut rx, BLOCKED_COOLDOWN).await;
             }
             ProxyAction::Direct => {
-                self.stats.record_processed();
-                self.stats.record_direct();
+                self.env.stats.record_processed();
+                self.env.stats.record_direct();
                 info!("直连 UDP {}:{}", display_host, key.orig_dst.port());
-                self.run_direct(
-                    key,
-                    first_payload,
-                    &mut rx,
-                    &mut reply,
-                    record_id,
-                    is_dns,
-                    idle_timeout,
-                )
-                .await;
+                self.run_direct(meta, first_payload, &mut rx, &mut reply).await;
             }
             ProxyAction::Proxy(target) => {
-                self.stats.record_processed();
-                self.stats.record_proxied();
+                self.env.stats.record_processed();
+                self.env.stats.record_proxied();
                 match target.proxy_type {
                     ProxyType::Socks5 => {
                         info!(
@@ -400,21 +373,11 @@ impl UdpRelay {
                             display_host,
                             key.orig_dst.port()
                         );
-                        self.run_socks5(
-                            key,
-                            target,
-                            socks5_target,
-                            first_payload,
-                            &mut rx,
-                            &mut reply,
-                            record_id,
-                            is_dns,
-                            idle_timeout,
-                        )
-                        .await;
+                        self.run_socks5(meta, target, socks5_target, first_payload, &mut rx, &mut reply)
+                            .await;
                     }
                     ProxyType::Http => {
-                        let reason = "HTTP 代理不支持 UDP 转发，请改用 SOCKS5 代理".to_string();
+                        let reason = "HTTP 代理不支持 UDP 转发，请改用 SOCKS5 代理";
                         warn!(
                             "UDP {}:{} 命中 HTTP 代理 {}：{}",
                             display_host,
@@ -422,8 +385,7 @@ impl UdpRelay {
                             target.addr,
                             reason
                         );
-                        self.recent
-                            .update(record_id, ConnectionStatus::Failed, Some(reason));
+                        self.fail(record_id, reason);
                         drain_briefly(&mut rx, BLOCKED_COOLDOWN).await;
                     }
                 }
@@ -431,113 +393,79 @@ impl UdpRelay {
         }
     }
 
+    fn fail(&self, record_id: u64, reason: impl Into<String>) {
+        self.env
+            .recent
+            .update(record_id, ConnectionStatus::Failed, Some(reason.into()));
+    }
+
     async fn run_direct(
         &self,
-        key: SessionKey,
+        meta: SessionMeta,
         first_payload: Vec<u8>,
         rx: &mut mpsc::Receiver<Vec<u8>>,
         reply: &mut ReplyChannel,
-        record_id: u64,
-        is_dns: bool,
-        idle_timeout: Duration,
     ) {
-        let upstream = match proxy_handler::bind_marked_udp(key.orig_dst.is_ipv4()) {
+        let upstream = match proxy_handler::bind_marked_udp(meta.key.orig_dst.is_ipv4()) {
             Ok(sock) => sock,
-            Err(err) => {
-                self.recent.update(
-                    record_id,
-                    ConnectionStatus::Failed,
-                    Some(format!("创建直连 UDP 套接字失败：{}", err)),
-                );
-                return;
-            }
+            Err(err) => return self.fail(meta.record_id, format!("创建直连 UDP 套接字失败：{}", err)),
         };
 
-        if let Err(err) = upstream.connect(key.orig_dst).await {
-            self.recent.update(
-                record_id,
-                ConnectionStatus::Failed,
-                Some(format!("直连 UDP 失败：{}", err)),
-            );
-            return;
+        if let Err(err) = upstream.connect(meta.key.orig_dst).await {
+            return self.fail(meta.record_id, format!("直连 UDP 失败：{}", err));
         }
 
         if let Err(err) = upstream.send(&first_payload).await {
-            self.recent.update(
-                record_id,
-                ConnectionStatus::Failed,
-                Some(format!("发送 UDP 报文失败：{}", err)),
-            );
-            return;
+            return self.fail(meta.record_id, format!("发送 UDP 报文失败：{}", err));
         }
 
-        self.recent
-            .update(record_id, ConnectionStatus::Connected, None);
+        self.env
+            .recent
+            .update(meta.record_id, ConnectionStatus::Connected, None);
 
         let mut buf = vec![0u8; MAX_UDP_PACKET];
         loop {
             tokio::select! {
                 maybe_pkt = rx.recv() => {
                     let Some(pkt) = maybe_pkt else {
-                        self.recent.update(record_id, ConnectionStatus::Closed, None);
+                        self.env.recent.update(meta.record_id, ConnectionStatus::Closed, None);
                         return;
                     };
                     if let Err(err) = upstream.send(&pkt).await {
-                        self.recent.update(
-                            record_id,
-                            ConnectionStatus::Failed,
-                            Some(format!("发送 UDP 失败：{}", err)),
-                        );
-                        return;
+                        return self.fail(meta.record_id, format!("发送 UDP 失败：{}", err));
                     }
                 }
                 recv_res = upstream.recv(&mut buf) => {
                     match recv_res {
                         Ok(n) => {
                             let payload = &buf[..n];
-                            if is_dns {
-                                self.dns_cache.record_from_response(payload);
+                            if meta.is_dns {
+                                self.env.dns_cache.record_from_response(payload);
                             }
-                            if let Err(err) = reply.send(key.orig_dst, payload).await {
+                            if let Err(err) = reply.send(meta.key.orig_dst, payload).await {
                                 debug!("UDP 直连回包失败: {:#}", err);
-                                self.recent.update(
-                                    record_id,
-                                    ConnectionStatus::Failed,
-                                    Some(format!("回包失败：{:#}", err)),
-                                );
-                                return;
+                                return self.fail(meta.record_id, format!("回包失败：{:#}", err));
                             }
                         }
-                        Err(err) => {
-                            self.recent.update(
-                                record_id,
-                                ConnectionStatus::Failed,
-                                Some(format!("接收 UDP 失败：{}", err)),
-                            );
-                            return;
-                        }
+                        Err(err) => return self.fail(meta.record_id, format!("接收 UDP 失败：{}", err)),
                     }
                 }
-                _ = tokio::time::sleep(idle_timeout) => {
-                    self.recent.update(record_id, ConnectionStatus::Closed, None);
+                _ = tokio::time::sleep(meta.idle_timeout) => {
+                    self.env.recent.update(meta.record_id, ConnectionStatus::Closed, None);
                     return;
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_socks5(
         &self,
-        key: SessionKey,
+        meta: SessionMeta,
         proxy: ProxyTarget,
         dest: Target,
         first_payload: Vec<u8>,
         rx: &mut mpsc::Receiver<Vec<u8>>,
         reply: &mut ReplyChannel,
-        record_id: u64,
-        is_dns: bool,
-        idle_timeout: Duration,
     ) {
         let assoc = match tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -549,17 +477,13 @@ impl UdpRelay {
             Ok(Err(err)) => {
                 let reason = format!("{:#}", err);
                 warn!("SOCKS5 UDP 建立失败: {}", reason);
-                self.recent
-                    .update(record_id, ConnectionStatus::Failed, Some(reason));
-                return;
+                return self.fail(meta.record_id, reason);
             }
             Err(_) => {
-                self.recent.update(
-                    record_id,
-                    ConnectionStatus::Failed,
-                    Some(format!("建立 SOCKS5 UDP 超时（{} 秒）", CONNECT_TIMEOUT.as_secs())),
+                return self.fail(
+                    meta.record_id,
+                    format!("建立 SOCKS5 UDP 超时（{} 秒）", CONNECT_TIMEOUT.as_secs()),
                 );
-                return;
             }
         };
 
@@ -567,31 +491,20 @@ impl UdpRelay {
         let upstream = assoc.socket;
         debug!(
             "UDP 会话 {} -> {} 使用 SOCKS5 中继 {}",
-            key.client, key.orig_dst, assoc.relay_addr
+            meta.key.client, meta.key.orig_dst, assoc.relay_addr
         );
 
         let encoded = match proxy_handler::encode_socks5_udp(&dest, &first_payload) {
             Ok(pkt) => pkt,
-            Err(err) => {
-                self.recent.update(
-                    record_id,
-                    ConnectionStatus::Failed,
-                    Some(format!("封装 SOCKS5 UDP 失败：{:#}", err)),
-                );
-                return;
-            }
+            Err(err) => return self.fail(meta.record_id, format!("封装 SOCKS5 UDP 失败：{:#}", err)),
         };
         if let Err(err) = upstream.send(&encoded).await {
-            self.recent.update(
-                record_id,
-                ConnectionStatus::Failed,
-                Some(format!("发送 SOCKS5 UDP 失败：{}", err)),
-            );
-            return;
+            return self.fail(meta.record_id, format!("发送 SOCKS5 UDP 失败：{}", err));
         }
 
-        self.recent
-            .update(record_id, ConnectionStatus::Connected, None);
+        self.env
+            .recent
+            .update(meta.record_id, ConnectionStatus::Connected, None);
 
         let mut buf = vec![0u8; MAX_UDP_PACKET];
         let mut ctrl_buf = [0u8; 16];
@@ -603,18 +516,13 @@ impl UdpRelay {
             tokio::select! {
                 maybe_pkt = rx.recv() => {
                     let Some(pkt) = maybe_pkt else {
-                        self.recent.update(record_id, ConnectionStatus::Closed, None);
+                        self.env.recent.update(meta.record_id, ConnectionStatus::Closed, None);
                         return;
                     };
                     match proxy_handler::encode_socks5_udp(&dest, &pkt) {
                         Ok(encoded) => {
                             if let Err(err) = upstream.send(&encoded).await {
-                                self.recent.update(
-                                    record_id,
-                                    ConnectionStatus::Failed,
-                                    Some(format!("发送 SOCKS5 UDP 失败：{}", err)),
-                                );
-                                return;
+                                return self.fail(meta.record_id, format!("发送 SOCKS5 UDP 失败：{}", err));
                             }
                         }
                         Err(err) => {
@@ -624,64 +532,42 @@ impl UdpRelay {
                 }
                 recv_res = upstream.recv(&mut buf) => {
                     match recv_res {
-                        Ok(n) => {
-                            match proxy_handler::decode_socks5_udp(&buf[..n]) {
-                                Ok((src_target, payload)) => {
-                                    if is_dns {
-                                        self.dns_cache.record_from_response(payload);
-                                    }
-                                    let reply_src = if rewrite_src_to_orig {
-                                        key.orig_dst
-                                    } else {
-                                        match src_target {
-                                            Target::Ip(addr)
-                                                if addr.is_ipv4() == key.client.is_ipv4() =>
-                                            {
-                                                addr
-                                            }
-                                            _ => key.orig_dst,
-                                        }
-                                    };
-                                    if let Err(err) = reply.send(reply_src, payload).await {
-                                        debug!("SOCKS5 UDP 回包失败: {:#}", err);
-                                        self.recent.update(
-                                            record_id,
-                                            ConnectionStatus::Failed,
-                                            Some(format!("回包失败：{:#}", err)),
-                                        );
-                                        return;
-                                    }
+                        Ok(n) => match proxy_handler::decode_socks5_udp(&buf[..n]) {
+                            Ok((src_target, payload)) => {
+                                if meta.is_dns {
+                                    self.env.dns_cache.record_from_response(payload);
                                 }
-                                Err(err) => {
-                                    debug!("忽略异常 SOCKS5 UDP 回包: {:#}", err);
+                                let reply_src = if rewrite_src_to_orig {
+                                    meta.key.orig_dst
+                                } else {
+                                    match src_target {
+                                        Target::Ip(addr)
+                                            if addr.is_ipv4() == meta.key.client.is_ipv4() =>
+                                        {
+                                            addr
+                                        }
+                                        _ => meta.key.orig_dst,
+                                    }
+                                };
+                                if let Err(err) = reply.send(reply_src, payload).await {
+                                    debug!("SOCKS5 UDP 回包失败: {:#}", err);
+                                    return self.fail(meta.record_id, format!("回包失败：{:#}", err));
                                 }
                             }
-                        }
-                        Err(err) => {
-                            self.recent.update(
-                                record_id,
-                                ConnectionStatus::Failed,
-                                Some(format!("接收 SOCKS5 UDP 失败：{}", err)),
-                            );
-                            return;
-                        }
+                            Err(err) => {
+                                debug!("忽略异常 SOCKS5 UDP 回包: {:#}", err);
+                            }
+                        },
+                        Err(err) => return self.fail(meta.record_id, format!("接收 SOCKS5 UDP 失败：{}", err)),
                     }
                 }
                 ctrl_res = control.read(&mut ctrl_buf) => {
-                    match ctrl_res {
-                        Ok(0) | Err(_) => {
-                            self.recent.update(
-                                record_id,
-                                ConnectionStatus::Failed,
-                                Some("SOCKS5 UDP 控制连接已断开".to_string()),
-                            );
-                            return;
-                        }
-                        Ok(_) => {}
+                    if matches!(ctrl_res, Ok(0) | Err(_)) {
+                        return self.fail(meta.record_id, "SOCKS5 UDP 控制连接已断开");
                     }
                 }
-                _ = tokio::time::sleep(idle_timeout) => {
-                    self.recent.update(record_id, ConnectionStatus::Closed, None);
+                _ = tokio::time::sleep(meta.idle_timeout) => {
+                    self.env.recent.update(meta.record_id, ConnectionStatus::Closed, None);
                     return;
                 }
             }
@@ -703,16 +589,17 @@ async fn drain_briefly(rx: &mut mpsc::Receiver<Vec<u8>>, duration: Duration) {
     }
 }
 
-fn describe(action: &ProxyAction) -> String {
-    match action {
-        ProxyAction::Direct => "直连".to_string(),
-        ProxyAction::Reject => "拒绝".to_string(),
-        ProxyAction::Proxy(target) => format!("代理 {:?}", target.proxy_type),
-    }
-}
-
 /// 创建并绑定 TPROXY UDP 监听套接字（设置 IP_TRANSPARENT + RECVORIGDSTADDR）。
 pub(crate) fn bind_tproxy_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    bind_transparent_udp(addr, false)
+}
+
+/// 创建用于把 UDP 回包送回客户端的透明套接字（伪造源地址为原始远端，并打 SELF_MARK 防回环）。
+pub(crate) fn bind_transparent_reply(src: SocketAddr) -> io::Result<UdpSocket> {
+    bind_transparent_udp(src, true)
+}
+
+fn bind_transparent_udp(addr: SocketAddr, for_reply: bool) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv4() {
         libc::AF_INET
     } else {
@@ -731,55 +618,26 @@ pub(crate) fn bind_tproxy_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
     set_sockopt_int(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    if for_reply {
+        set_sockopt_int(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+        proxy_handler::set_self_mark(fd.as_raw_fd());
+    }
+
     if addr.is_ipv4() {
         set_sockopt_int(fd.as_raw_fd(), libc::SOL_IP, IP_TRANSPARENT, 1)?;
-        set_sockopt_int(fd.as_raw_fd(), libc::SOL_IP, IP_RECVORIGDSTADDR, 1)?;
+        if !for_reply {
+            set_sockopt_int(fd.as_raw_fd(), libc::SOL_IP, IP_RECVORIGDSTADDR, 1)?;
+        }
     } else {
         set_sockopt_int(fd.as_raw_fd(), libc::SOL_IPV6, libc::IPV6_V6ONLY, 1)?;
         set_sockopt_int(fd.as_raw_fd(), libc::SOL_IPV6, IPV6_TRANSPARENT, 1)?;
-        set_sockopt_int(fd.as_raw_fd(), libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, 1)?;
+        if !for_reply {
+            set_sockopt_int(fd.as_raw_fd(), libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, 1)?;
+        }
     }
 
     bind_raw_addr(fd.as_raw_fd(), addr)?;
-
-    let std_sock = std::net::UdpSocket::from(fd);
-    UdpSocket::from_std(std_sock)
-}
-
-/// 创建用于把 UDP 回包送回客户端的透明套接字（伪造源地址为原始远端，并打 SELF_MARK 防回环）。
-pub(crate) fn bind_transparent_reply(src: SocketAddr) -> io::Result<UdpSocket> {
-    let domain = if src.is_ipv4() {
-        libc::AF_INET
-    } else {
-        libc::AF_INET6
-    };
-    let raw = unsafe {
-        libc::socket(
-            domain,
-            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-    set_sockopt_int(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
-    set_sockopt_int(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
-    proxy_handler::set_self_mark(fd.as_raw_fd());
-
-    if src.is_ipv4() {
-        set_sockopt_int(fd.as_raw_fd(), libc::SOL_IP, IP_TRANSPARENT, 1)?;
-    } else {
-        set_sockopt_int(fd.as_raw_fd(), libc::SOL_IPV6, libc::IPV6_V6ONLY, 1)?;
-        set_sockopt_int(fd.as_raw_fd(), libc::SOL_IPV6, IPV6_TRANSPARENT, 1)?;
-    }
-
-    bind_raw_addr(fd.as_raw_fd(), src)?;
-
-    let std_sock = std::net::UdpSocket::from(fd);
-    UdpSocket::from_std(std_sock)
+    UdpSocket::from_std(std::net::UdpSocket::from(fd))
 }
 
 fn set_sockopt_int(
@@ -886,18 +744,10 @@ pub(crate) fn recv_with_orig_dst(
             let level = (*cmsg).cmsg_level;
             let ty = (*cmsg).cmsg_type;
             if level == libc::SOL_IP && ty == IP_ORIGDSTADDR {
-                let data = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in;
-                let sin = std::ptr::read_unaligned(data);
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let port = u16::from_be(sin.sin_port);
-                orig_dst = Some(SocketAddr::new(IpAddr::V4(ip), port));
+                orig_dst = Some(read_sockaddr_v4(libc::CMSG_DATA(cmsg)));
                 break;
             } else if level == libc::SOL_IPV6 && ty == IPV6_ORIGDSTADDR {
-                let data = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6;
-                let sin6 = std::ptr::read_unaligned(data);
-                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                let port = u16::from_be(sin6.sin6_port);
-                orig_dst = Some(SocketAddr::new(IpAddr::V6(ip), port));
+                orig_dst = Some(read_sockaddr_v6(libc::CMSG_DATA(cmsg)));
                 break;
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -914,24 +764,27 @@ pub(crate) fn recv_with_orig_dst(
     Ok((n as usize, client, orig_dst))
 }
 
+unsafe fn read_sockaddr_v4(ptr: *const u8) -> SocketAddr {
+    let sin = std::ptr::read_unaligned(ptr as *const libc::sockaddr_in);
+    SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))),
+        u16::from_be(sin.sin_port),
+    )
+}
+
+unsafe fn read_sockaddr_v6(ptr: *const u8) -> SocketAddr {
+    let sin6 = std::ptr::read_unaligned(ptr as *const libc::sockaddr_in6);
+    SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)),
+        u16::from_be(sin6.sin6_port),
+    )
+}
+
 fn sockaddr_storage_to_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    let ptr = storage as *const libc::sockaddr_storage as *const u8;
     match storage.ss_family as libc::c_int {
-        libc::AF_INET => {
-            let sin = unsafe {
-                std::ptr::read_unaligned(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in)
-            };
-            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            let port = u16::from_be(sin.sin_port);
-            Some(SocketAddr::new(IpAddr::V4(ip), port))
-        }
-        libc::AF_INET6 => {
-            let sin6 = unsafe {
-                std::ptr::read_unaligned(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6)
-            };
-            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            let port = u16::from_be(sin6.sin6_port);
-            Some(SocketAddr::new(IpAddr::V6(ip), port))
-        }
+        libc::AF_INET => Some(unsafe { read_sockaddr_v4(ptr) }),
+        libc::AF_INET6 => Some(unsafe { read_sockaddr_v6(ptr) }),
         _ => None,
     }
 }
@@ -939,8 +792,12 @@ fn sockaddr_storage_to_addr(storage: &libc::sockaddr_storage) -> Option<SocketAd
 #[cfg(test)]
 mod tests {
     use super::*;
-    use routetile_core::config::{NamedProxy, Rule, RuleAction};
-    use routetile_core::MatchPattern;
+    use crate::dns_cache::DnsCache;
+    use crate::stats::{Recent, SharedStats};
+    use routetile_core::config::{InterceptScope, NamedProxy, Rule, RuleAction};
+    use routetile_core::{MatchPattern, RuleEngine};
+    use std::path::PathBuf;
+    use std::sync::RwLock;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
@@ -961,15 +818,15 @@ mod tests {
         recent: Arc<Recent>,
         dns_cache: Arc<DnsCache>,
     ) -> Arc<UdpRelay> {
-        let mut relay = UdpRelay::new(
-            Arc::new(RwLock::new(engine)),
+        let mut relay = UdpRelay::new(RelayEnv {
+            engine: Arc::new(RwLock::new(engine)),
             stats,
             recent,
             dns_cache,
-            0,
-            PathBuf::from("/sys/fs/cgroup/routetile"),
-            InterceptScope::Cgroup,
-        );
+            port: 0,
+            cgroup: PathBuf::from("/sys/fs/cgroup/routetile"),
+            intercept: InterceptScope::Cgroup,
+        });
         relay.idle_timeout = Duration::from_millis(300);
         Arc::new(relay)
     }
@@ -1223,15 +1080,15 @@ mod tests {
         let stats = crate::stats::Stats::shared();
         let recent = Recent::shared();
         let dns_cache = DnsCache::shared();
-        let mut relay = UdpRelay::new(
-            Arc::new(RwLock::new(RuleEngine::new(cfg))),
-            Arc::clone(&stats),
-            Arc::clone(&recent),
-            Arc::clone(&dns_cache),
-            0,
-            PathBuf::from("/sys/fs/cgroup/routetile"),
-            InterceptScope::Cgroup,
-        );
+        let mut relay = UdpRelay::new(RelayEnv {
+            engine: Arc::new(RwLock::new(RuleEngine::new(cfg))),
+            stats: Arc::clone(&stats),
+            recent: Arc::clone(&recent),
+            dns_cache: Arc::clone(&dns_cache),
+            port: 0,
+            cgroup: PathBuf::from("/sys/fs/cgroup/routetile"),
+            intercept: InterceptScope::Cgroup,
+        });
         relay.idle_timeout = Duration::from_secs(5);
         let relay = Arc::new(relay);
 

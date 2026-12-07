@@ -99,7 +99,6 @@ fn parse_tls_sni(data: &[u8]) -> Parse {
     if hs[0] != 0x01 {
         return Parse::NotApplicable; // 不是 ClientHello
     }
-    let hs_len = u32::from_be_bytes([0, hs[1], hs[2], hs[3]]) as usize;
 
     // 跳过版本(2) + random(32)
     let mut pos = 4 + 34;
@@ -167,7 +166,6 @@ fn parse_tls_sni(data: &[u8]) -> Parse {
         pos += ext_len;
     }
 
-    let _ = hs_len;
     if data.len() < 5 + record_len {
         Parse::NeedMore
     } else {

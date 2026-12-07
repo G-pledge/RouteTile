@@ -8,7 +8,5 @@ license.workspace = true
 [dependencies]
 clap.workspace = true
 anyhow.workspace = true
-tokio = { workspace = true }
-serde.workspace = true
 
 routetile-core = { path = "../routetile-core" }

@@ -8,7 +8,8 @@ use aya::{
     Bpf,
 };
 use bytes::BytesMut;
-use routetile_core::{Config, ConnectionInfo, Protocol};
+use routetile_core::Protocol;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::task;
@@ -20,7 +21,7 @@ pub struct BpfManager {
 
 impl BpfManager {
     /// 创建并加载 BPF 程序
-    pub fn new(cgroup_path: &Path, _config: Config) -> Result<Self> {
+    pub fn new(cgroup_path: &Path) -> Result<Self> {
         // 加载 BPF 字节码
         let mut bpf = Bpf::load(include_bytes_aligned!(
             "../../target/bpf/routetile-bpf"
@@ -49,16 +50,11 @@ impl BpfManager {
     }
 
     /// 运行事件循环，处理从 BPF 程序接收的连接事件
-    pub async fn run_event_loop(
-        mut self,
-        stats: SharedStats,
-    ) -> Result<()> {
-        // 获取 perf event array
+    pub async fn run_event_loop(mut self, stats: SharedStats) -> Result<()> {
         let mut perf_array = AsyncPerfEventArray::try_from(
             self.bpf.take_map("EVENTS").context("找不到 EVENTS map")?,
         )?;
 
-        // 为每个 CPU 创建一个处理任务
         let cpus = online_cpus().context("获取在线 CPU 失败")?;
         let mut tasks = Vec::new();
 
@@ -70,13 +66,16 @@ impl BpfManager {
                 let mut buffers = vec![BytesMut::with_capacity(1024); 10];
 
                 loop {
-                    let events = buf.read_events(&mut buffers).await;
-                    match events {
+                    match buf.read_events(&mut buffers).await {
                         Ok(read) => {
                             for buf in buffers.iter_mut().take(read.read) {
-                                let event = parse_event(buf);
-                                if let Some(conn) = event {
-                                    Self::handle_connection(&stats, &conn);
+                                if let Some((pid, ip, port, proto)) = parse_event(buf) {
+                                    // 内核钩子只负责「看见」，转发由中继负责，两边统计不重叠。
+                                    stats.record_observed();
+                                    debug!(
+                                        "内核观测到连接: {}:{} (pid={}, {:?})",
+                                        ip, port, pid, proto
+                                    );
                                 }
                             }
                         }
@@ -91,57 +90,28 @@ impl BpfManager {
             tasks.push(task);
         }
 
-        // 等待所有任务
         for task in tasks {
             task.await?;
         }
 
         Ok(())
     }
-
-    /// 内核钩子只负责「看见」，转发由中继负责，两边统计不重叠。
-    fn handle_connection(stats: &SharedStats, conn: &ConnectionInfo) {
-        stats.record_observed();
-        debug!(
-            "内核观测到连接: {}:{} (pid={}, {:?})",
-            conn.destination, conn.port, conn.pid, conn.protocol
-        );
-    }
 }
 
-// 解析从 BPF 接收的事件
-fn parse_event(buf: &BytesMut) -> Option<ConnectionInfo> {
+/// 解析从 BPF 接收的原始事件：pid(4) + addr(4) + port(2) + protocol(1)。
+fn parse_event(buf: &BytesMut) -> Option<(u32, Ipv4Addr, u16, Protocol)> {
     if buf.len() < 11 {
-        // pid(4) + addr(4) + port(2) + protocol(1)
         return None;
     }
 
     let pid = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let addr = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let ip = Ipv4Addr::from(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]));
     let port = u16::from_be_bytes([buf[8], buf[9]]);
-    let protocol = buf[10];
-
-    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(addr));
-    let destination = ip.to_string();
-
-    let info = crate::proc_lookup::process_info(pid);
-    let (process, exe, ancestors) = match info {
-        Some(info) => (Some(info.name), info.exe, info.ancestors),
-        None => (None, None, Vec::new()),
+    let proto = if buf[10] == 6 {
+        Protocol::Tcp
+    } else {
+        Protocol::Udp
     };
 
-    Some(ConnectionInfo {
-        destination,
-        ip: Some(ip),
-        port,
-        pid,
-        process,
-        exe,
-        ancestors,
-        protocol: if protocol == 6 {
-            Protocol::Tcp
-        } else {
-            Protocol::Udp
-        },
-    })
+    Some((pid, ip, port, proto))
 }

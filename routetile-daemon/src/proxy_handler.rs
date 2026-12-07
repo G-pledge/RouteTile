@@ -167,16 +167,7 @@ async fn socks5_connect(proxy: &ProxyTarget, dest: &Target) -> Result<TcpStream>
     stream.write_all(&request).await.context("SOCKS5 请求发送失败")?;
 
     // 3. 读响应（地址长度取决于类型）
-    let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await.context("SOCKS5 响应读取失败")?;
-    if head[0] != 0x05 {
-        anyhow::bail!("SOCKS5 响应版本号错误: {}", head[0]);
-    }
-    if head[1] != 0x00 {
-        anyhow::bail!("SOCKS5 代理拒绝连接，错误码 0x{:02x}", head[1]);
-    }
-
-    let _ = read_socks5_addr(&mut stream, head[3]).await?;
+    let _ = read_socks5_reply(&mut stream, "连接").await?;
 
     debug!("SOCKS5 隧道建立: {} -> {}", proxy.addr, dest.authority());
     Ok(stream)
@@ -213,19 +204,7 @@ pub async fn open_socks5_udp(proxy: &ProxyTarget) -> Result<Socks5UdpRelay> {
         .await
         .context("SOCKS5 UDP ASSOCIATE 请求发送失败")?;
 
-    let mut head = [0u8; 4];
-    control
-        .read_exact(&mut head)
-        .await
-        .context("SOCKS5 UDP ASSOCIATE 响应读取失败")?;
-    if head[0] != 0x05 {
-        anyhow::bail!("SOCKS5 UDP 响应版本号错误: {}", head[0]);
-    }
-    if head[1] != 0x00 {
-        anyhow::bail!("SOCKS5 代理拒绝 UDP 转发，错误码 0x{:02x}", head[1]);
-    }
-
-    let bound = read_socks5_addr(&mut control, head[3]).await?;
+    let bound = read_socks5_reply(&mut control, "UDP 转发").await?;
     let relay_addr = match bound {
         Target::Ip(addr) => {
             // Clash / mihomo / sing-box 等经常返回 0.0.0.0:port 或 [::]:port，
@@ -347,6 +326,18 @@ fn encode_socks5_addr(dest: &Target, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+async fn read_socks5_reply(stream: &mut TcpStream, action: &str) -> Result<Target> {
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await.context("SOCKS5 响应读取失败")?;
+    if head[0] != 0x05 {
+        anyhow::bail!("SOCKS5 响应版本号错误: {}", head[0]);
+    }
+    if head[1] != 0x00 {
+        anyhow::bail!("SOCKS5 代理拒绝{}，错误码 0x{:02x}", action, head[1]);
+    }
+    read_socks5_addr(stream, head[3]).await
+}
+
 async fn read_socks5_addr(stream: &mut TcpStream, atyp: u8) -> Result<Target> {
     match atyp {
         0x01 => {
@@ -443,10 +434,7 @@ async fn http_connect(proxy: &ProxyTarget, dest: &Target) -> Result<TcpStream> {
 
 /// 把 IP 地址和端口拼成 `Target`。
 pub fn ip_target(ip: IpAddr, port: u16) -> Target {
-    match ip {
-        IpAddr::V4(v4) => Target::Ip(SocketAddr::V4(std::net::SocketAddrV4::new(v4, port))),
-        IpAddr::V6(v6) => Target::Ip(SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, 0))),
-    }
+    Target::Ip(SocketAddr::new(ip, port))
 }
 
 fn base64_encode(input: &[u8]) -> String {

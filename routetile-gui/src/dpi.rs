@@ -109,7 +109,7 @@ fn parse_kscreen_json(json: &str) -> Option<(f32, u32, u32)> {
             .get("priority")
             .and_then(|v| v.as_u64())
             .unwrap_or(u64::MAX);
-        if best.map_or(true, |(bp, _, _, _)| priority < bp) {
+        if best.is_none_or(|(bp, _, _, _)| priority < bp) {
             best = Some((priority, scale, width, height));
         }
     }
@@ -202,8 +202,8 @@ mod tests {
             height_px: 1440,
         };
         let (w, h) = qhd.initial_logical_size();
-        assert!(w >= 1300.0 && w <= 1500.0, "2K 屏宽应在合理区间: {w}");
-        assert!(h >= 800.0 && h <= 950.0, "2K 屏高应在合理区间: {h}");
+        assert!((1300.0..=1500.0).contains(&w), "2K 屏宽应在合理区间: {w}");
+        assert!((800.0..=950.0).contains(&h), "2K 屏高应在合理区间: {h}");
 
         let small = DisplayInfo {
             scale: 1.0,

@@ -26,55 +26,43 @@ use tracing::{debug, info, warn};
 /// 包含连接代理及代理握手，避免无响应的上游一直挂在「连接中」。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// TCP 与 UDP 中继共用的运行上下文。
+#[derive(Clone)]
+pub struct RelayEnv {
+    pub engine: Arc<RwLock<RuleEngine>>,
+    pub stats: SharedStats,
+    pub recent: Arc<Recent>,
+    pub dns_cache: Arc<DnsCache>,
+    pub port: u16,
+    /// 路由组路径（要查连接归属哪个程序时用）
+    pub cgroup: PathBuf,
+    /// 接管范围：决定查归属进程时扫哪些进程
+    pub intercept: InterceptScope,
+}
+
 /// 中继主体。
 pub struct Relay {
-    engine: Arc<RwLock<RuleEngine>>,
-    stats: SharedStats,
-    recent: Arc<Recent>,
-    dns_cache: Arc<DnsCache>,
-    port: u16,
+    env: RelayEnv,
     /// 嗅探最多等多久
     sniff_budget: Duration,
-    /// 路由组路径（要查连接归属哪个程序时用）
-    cgroup: PathBuf,
-    /// 接管范围：决定查归属进程时扫哪些进程
-    intercept: InterceptScope,
 }
 
 impl Relay {
-    pub fn new(
-        engine: Arc<RwLock<RuleEngine>>,
-        stats: SharedStats,
-        recent: Arc<Recent>,
-        dns_cache: Arc<DnsCache>,
-        port: u16,
-        sniff_budget: Duration,
-        cgroup: PathBuf,
-        intercept: InterceptScope,
-    ) -> Self {
-        Self {
-            engine,
-            stats,
-            recent,
-            dns_cache,
-            port,
-            sniff_budget,
-            cgroup,
-            intercept,
-        }
+    pub fn new(env: RelayEnv, sniff_budget: Duration) -> Self {
+        Self { env, sniff_budget }
     }
 
     pub async fn run(self) -> Result<()> {
         let relay = Arc::new(self);
 
-        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, relay.port))
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, relay.env.port))
             .await
-            .map_err(|e| anyhow::anyhow!("中继监听 127.0.0.1:{} 失败: {}", relay.port, e))?;
-        info!("中继监听 127.0.0.1:{}", relay.port);
+            .map_err(|e| anyhow::anyhow!("中继监听 127.0.0.1:{} 失败: {}", relay.env.port, e))?;
+        info!("中继监听 127.0.0.1:{}", relay.env.port);
 
         // IPv6 目标会被重定向到 ::1，能监听就一起监听
-        if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, relay.port)).await {
-            info!("中继监听 [::1]:{}", relay.port);
+        if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, relay.env.port)).await {
+            info!("中继监听 [::1]:{}", relay.env.port);
             let task_relay = Arc::clone(&relay);
             tokio::spawn(async move { task_relay.accept_loop(v6).await });
         }
@@ -119,10 +107,10 @@ impl Relay {
         let host = match sniff::sniff_host(&client, orig.port(), self.sniff_budget).await {
             Sniffed::Host(host) => {
                 // 反写进共享 DNS 缓存，让同站点后续的 UDP/QUIC 也能带上域名走远程解析
-                self.dns_cache.insert(orig.ip(), host.clone(), 300);
+                self.env.dns_cache.insert(orig.ip(), host.clone(), 300);
                 Some(host)
             }
-            Sniffed::Unknown => self.dns_cache.lookup(orig.ip()),
+            Sniffed::Unknown => self.env.dns_cache.lookup(orig.ip()),
         };
 
         let dest = match &host {
@@ -133,29 +121,15 @@ impl Relay {
             None => proxy_handler::ip_target(orig.ip(), orig.port()),
         };
 
-        // 重定向过来的连接仍保留客户端原来的本地地址和端口，
-        // 挪到阻塞线程池做 /proc 查表，绝不卡住 Tokio 异步转发线程。
-        let local = client.peer_addr().ok();
-        let intercept = self.intercept;
-        let cgroup = self.cgroup.clone();
-        let (pid, process, exe, ancestors) = tokio::task::spawn_blocking(move || {
-            let owner = match (intercept, local) {
-                (InterceptScope::Cgroup, Some(local)) => {
-                    let candidates = proc_lookup::cgroup_pids(&cgroup);
-                    proc_lookup::owner_of_connection(local, orig, &candidates)
-                }
-                (InterceptScope::All, Some(local)) => {
-                    proc_lookup::owner_of_connection_anywhere(local, orig)
-                }
-                _ => None,
-            };
-            match owner.and_then(proc_lookup::process_info) {
-                Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe, info.ancestors),
-                None => (0, None, None, Vec::new()),
-            }
-        })
-        .await
-        .unwrap_or((0, None, None, Vec::new()));
+        // 重定向过来的连接仍保留客户端原来的本地地址和端口
+        let (pid, process, exe, ancestors) = proc_lookup::lookup_owner_async(
+            Protocol::Tcp,
+            client.peer_addr().ok(),
+            orig,
+            self.env.intercept,
+            self.env.cgroup.clone(),
+        )
+        .await;
 
         if pid == 0 {
             debug!(
@@ -176,7 +150,7 @@ impl Relay {
             protocol: Protocol::Tcp,
         };
 
-        let rule_match = match self.engine.read() {
+        let rule_match = match self.env.engine.read() {
             Ok(engine) => engine.match_connection(&conn),
             Err(_) => {
                 warn!("规则引擎锁已损坏，连接按直连处理");
@@ -184,8 +158,8 @@ impl Relay {
             }
         };
 
-        let action_text = describe(&rule_match.action);
-        let record_id = self.recent.push(ConnectionRecord {
+        let action_text = rule_match.action.describe();
+        let record_id = self.env.recent.push(ConnectionRecord {
             info: conn.clone(),
             rule_name: rule_match.rule_name.clone(),
             action: action_text.clone(),
@@ -200,15 +174,15 @@ impl Relay {
 
         let upstream = match &rule_match.action {
             ProxyAction::Direct => {
-                self.stats.record_processed();
-                self.stats.record_direct();
+                self.env.stats.record_processed();
+                self.env.stats.record_direct();
                 info!("直连 {}:{}", dest.host(), dest.port());
 
                 tokio::time::timeout(CONNECT_TIMEOUT, proxy_handler::connect_direct(orig)).await
             }
             ProxyAction::Proxy(target) => {
-                self.stats.record_processed();
-                self.stats.record_proxied();
+                self.env.stats.record_processed();
+                self.env.stats.record_proxied();
                 info!(
                     "经代理 {:?} {} 转发 {}:{}",
                     target.proxy_type,
@@ -220,8 +194,8 @@ impl Relay {
                 tokio::time::timeout(CONNECT_TIMEOUT, proxy_handler::open_via(target, &dest)).await
             }
             ProxyAction::Reject => {
-                self.stats.record_processed();
-                self.stats.record_rejected();
+                self.env.stats.record_processed();
+                self.env.stats.record_rejected();
                 info!("拒绝 {}:{}（动作 {}）", dest.host(), dest.port(), action_text);
                 // 直接 drop，客户端会看到连接被关闭。
                 return Ok(());
@@ -233,13 +207,13 @@ impl Relay {
         });
         match upstream {
             Ok(upstream) => {
-                self.recent.update(record_id, ConnectionStatus::Connected, None);
+                self.env.recent.update(record_id, ConnectionStatus::Connected, None);
                 self.splice(client, upstream, record_id).await;
             }
             Err(error) => {
                 let reason = format!("{:#}", error);
                 warn!("{} {}:{} 失败: {}", action_text, dest.host(), dest.port(), reason);
-                self.recent.update(record_id, ConnectionStatus::Failed, Some(reason));
+                self.env.recent.update(record_id, ConnectionStatus::Failed, Some(reason));
             }
         }
 
@@ -250,31 +224,23 @@ impl Relay {
         match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
             Ok((c2s, s2c)) => {
                 debug!("连接结束：上行 {} 字节，下行 {} 字节", c2s, s2c);
-                self.recent.update(record_id, ConnectionStatus::Closed, None);
+                self.env.recent.update(record_id, ConnectionStatus::Closed, None);
             }
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
                 // 浏览器取消冗余预连接、切换页面或广告屏蔽主动掐断连接时，
                 // 写端会收到 Broken pipe，这属于正常断开，不标成红色失败。
                 debug!("对端提前关闭连接（Broken pipe）");
-                self.recent.update(record_id, ConnectionStatus::Closed, None);
+                self.env.recent.update(record_id, ConnectionStatus::Closed, None);
             }
             Err(error) => {
                 debug!("转发中断: {:?}", error);
-                self.recent.update(
+                self.env.recent.update(
                     record_id,
                     ConnectionStatus::Failed,
                     Some(format!("传输中断：{}", error)),
                 );
             }
         }
-    }
-}
-
-fn describe(action: &ProxyAction) -> String {
-    match action {
-        ProxyAction::Direct => "直连".to_string(),
-        ProxyAction::Reject => "拒绝".to_string(),
-        ProxyAction::Proxy(target) => format!("代理 {:?}", target.proxy_type),
     }
 }
 
@@ -391,14 +357,16 @@ mod tests {
         orig: SocketAddr,
     ) -> (TcpStream, tokio::task::JoinHandle<Result<()>>) {
         let relay = Relay::new(
-            Arc::new(RwLock::new(engine)),
-            stats,
-            recent,
-            DnsCache::shared(),
-            0,
+            RelayEnv {
+                engine: Arc::new(RwLock::new(engine)),
+                stats,
+                recent,
+                dns_cache: DnsCache::shared(),
+                port: 0,
+                cgroup: PathBuf::from("/sys/fs/cgroup/routetile"),
+                intercept: InterceptScope::Cgroup,
+            },
             Duration::from_millis(30),
-            PathBuf::from("/sys/fs/cgroup/routetile"),
-            routetile_core::config::InterceptScope::Cgroup,
         );
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -630,14 +598,16 @@ mod tests {
         config.intercept = routetile_core::config::InterceptScope::All;
 
         let relay = Arc::new(Relay::new(
-            Arc::new(RwLock::new(RuleEngine::new(config))),
-            stats,
-            Arc::clone(&recent),
-            DnsCache::shared(),
-            0,
+            RelayEnv {
+                engine: Arc::new(RwLock::new(RuleEngine::new(config))),
+                stats,
+                recent: Arc::clone(&recent),
+                dns_cache: DnsCache::shared(),
+                port: 0,
+                cgroup: PathBuf::from("/sys/fs/cgroup/routetile"),
+                intercept: InterceptScope::All,
+            },
             Duration::from_millis(30),
-            PathBuf::from("/sys/fs/cgroup/routetile"),
-            routetile_core::config::InterceptScope::All,
         ));
 
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

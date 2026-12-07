@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     // 检查 root 权限
-    if !nix::unistd::Uid::effective().is_root() {
+    if unsafe { libc::geteuid() != 0 } {
         anyhow::bail!("routetile-daemon 需要 root 权限才能加载 BPF 程序");
     }
 
@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
         InterceptScope::All => std::path::PathBuf::from("/sys/fs/cgroup"),
         InterceptScope::Cgroup => args.cgroup.clone(),
     };
-    let bpf = bpf_manager::BpfManager::new(&observe_at, config.clone())
+    let bpf = bpf_manager::BpfManager::new(&observe_at)
         .context("初始化 BPF 管理器失败")?;
     info!("BPF 程序已加载并附加到 cgroup");
 
@@ -132,28 +132,21 @@ async fn main() -> Result<()> {
         )
     };
 
-    // TCP 中继：真正搬运 TCP 字节的地方
+    // TCP + UDP 中继共用运行上下文
+    let relay_env = relay::RelayEnv {
+        engine: Arc::clone(&engine),
+        stats: Arc::clone(&stats),
+        recent: Arc::clone(&recent),
+        dns_cache,
+        port: args.relay_port,
+        cgroup: args.cgroup.clone(),
+        intercept: config.intercept,
+    };
     let relay = relay::Relay::new(
-        Arc::clone(&engine),
-        Arc::clone(&stats),
-        Arc::clone(&recent),
-        Arc::clone(&dns_cache),
-        args.relay_port,
+        relay_env.clone(),
         std::time::Duration::from_millis(args.sniff_ms),
-        args.cgroup.clone(),
-        config.intercept,
     );
-
-    // UDP 透明中继：接管 QUIC / DNS / 游戏等所有 UDP 流量
-    let udp_relay = udp_relay::UdpRelay::new(
-        Arc::clone(&engine),
-        Arc::clone(&stats),
-        Arc::clone(&recent),
-        Arc::clone(&dns_cache),
-        args.relay_port,
-        args.cgroup.clone(),
-        config.intercept,
-    );
+    let udp_relay = udp_relay::UdpRelay::new(relay_env);
 
     // 界面点「停止服务」时用它叫醒主循环
     let shutdown = Arc::new(tokio::sync::Notify::new());
@@ -211,37 +204,44 @@ async fn main() -> Result<()> {
 /// 经 pkexec 启动时身份在 `PKEXEC_UID`，经 sudo 启动时在 `SUDO_UID`。
 /// 交接之后，普通用户自己就能把进程写进 cgroup.procs，不必再 sudo。
 fn give_cgroup_to_caller(cgroup: &Path) -> Result<Option<String>> {
-    use nix::unistd::{Uid, User};
-
     let raw = std::env::var("PKEXEC_UID")
         .or_else(|_| std::env::var("SUDO_UID"))
         .ok();
 
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let Ok(uid) = raw.parse::<u32>() else {
+    let Some(uid) = raw.and_then(|s| s.parse::<u32>().ok()) else {
         return Ok(None);
     };
 
-    let user = User::from_uid(Uid::from_raw(uid))
-        .context("查询用户失败")?
-        .context("PKEXEC_UID / SUDO_UID 对应的用户不存在")?;
+    let (gid, username) = lookup_user(uid)?;
 
     // 目录和里面的控制文件都要交，否则普通用户还是写不进去
-    std::os::unix::fs::chown(cgroup, Some(uid), Some(user.gid.as_raw()))
+    std::os::unix::fs::chown(cgroup, Some(uid), Some(gid))
         .with_context(|| format!("chown {} 失败", cgroup.display()))?;
 
     if let Ok(entries) = std::fs::read_dir(cgroup) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Err(e) = std::os::unix::fs::chown(&path, Some(uid), Some(user.gid.as_raw())) {
+            if let Err(e) = std::os::unix::fs::chown(&path, Some(uid), Some(gid)) {
                 debug!("chown {} 失败: {}", path.display(), e);
             }
         }
     }
 
-    Ok(Some(user.name))
+    Ok(Some(username))
+}
+
+fn lookup_user(uid: u32) -> Result<(u32, String)> {
+    let pwd = unsafe { libc::getpwuid(uid) };
+    anyhow::ensure!(!pwd.is_null(), "PKEXEC_UID / SUDO_UID 对应的用户不存在");
+    let (gid, name_ptr) = unsafe { ((*pwd).pw_gid, (*pwd).pw_name) };
+    let name = if name_ptr.is_null() {
+        uid.to_string()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Ok((gid, name))
 }
 
 fn init_logging(level: &str) -> Result<()> {

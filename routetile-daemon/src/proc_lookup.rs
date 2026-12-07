@@ -7,8 +7,12 @@
 //! 2. 「全部接管」模式下优先查最近命中的热 PID 缓存（浏览器所有网络来自同一个 NetworkService
 //!    进程，命中只需 <0.2ms），未命中时再按 uid 过滤扫描 `/proc/<pid>/fd/*`
 
+use routetile_core::config::InterceptScope;
+use routetile_core::Protocol;
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 const RECENT_PID_CAP: usize = 24;
@@ -264,6 +268,37 @@ fn find_owner_anywhere(socket_entries: &[(u64, u32)]) -> Option<u32> {
     None
 }
 
+/// 在阻塞线程池里反查连接的归属进程（TCP / UDP 共用），避免阻塞异步转发线程。
+pub async fn lookup_owner_async(
+    protocol: Protocol,
+    local: Option<SocketAddr>,
+    remote: SocketAddr,
+    intercept: InterceptScope,
+    cgroup: PathBuf,
+) -> (u32, Option<String>, Option<String>, Vec<String>) {
+    let Some(local) = local else {
+        return (0, None, None, Vec::new());
+    };
+    tokio::task::spawn_blocking(move || {
+        let owner = match (protocol, intercept) {
+            (Protocol::Tcp, InterceptScope::Cgroup) => {
+                owner_of_connection(local, remote, &cgroup_pids(&cgroup))
+            }
+            (Protocol::Tcp, InterceptScope::All) => owner_of_connection_anywhere(local, remote),
+            (Protocol::Udp, InterceptScope::Cgroup) => {
+                owner_of_udp_connection(local, remote, &cgroup_pids(&cgroup))
+            }
+            (Protocol::Udp, InterceptScope::All) => owner_of_udp_connection_anywhere(local, remote),
+        };
+        match owner.and_then(process_info) {
+            Some(info) => (owner.unwrap_or(0), Some(info.name), info.exe, info.ancestors),
+            None => (0, None, None, Vec::new()),
+        }
+    })
+    .await
+    .unwrap_or((0, None, None, Vec::new()))
+}
+
 /// `/proc/net/tcp*` 里本地和远端 IP、端口都匹配的 `(inode, uid)`。
 fn sockets_on_connection(
     local: std::net::SocketAddr,
@@ -275,45 +310,41 @@ fn sockets_on_connection(
         return results;
     }
 
-    let files: &[&str] = if remote.is_ipv4() {
-        &["/proc/net/tcp"]
-    } else if remote.is_ipv6() {
-        &["/proc/net/tcp6"]
+    let file = if remote.is_ipv4() {
+        "/proc/net/tcp"
     } else {
+        "/proc/net/tcp6"
+    };
+
+    let Ok(text) = std::fs::read_to_string(file) else {
         return results;
     };
 
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(file) else {
+    for line in text.lines().skip(1) {
+        // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 {
+            continue;
+        }
+
+        let Some((local_addr, local_port)) = parse_proc_endpoint(fields[1]) else {
+            continue;
+        };
+        let Some((remote_addr, remote_port)) = parse_proc_endpoint(fields[2]) else {
             continue;
         };
 
-        for line in text.lines().skip(1) {
-            // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 10 {
-                continue;
-            }
+        if local_addr != local.ip()
+            || local_port != local.port()
+            || remote_addr != remote.ip()
+            || remote_port != remote.port()
+        {
+            continue;
+        }
 
-            let Some((local_addr, local_port)) = parse_proc_endpoint(fields[1]) else {
-                continue;
-            };
-            let Some((remote_addr, remote_port)) = parse_proc_endpoint(fields[2]) else {
-                continue;
-            };
-
-            if local_addr != local.ip()
-                || local_port != local.port()
-                || remote_addr != remote.ip()
-                || remote_port != remote.port()
-            {
-                continue;
-            }
-
-            if let (Ok(uid), Ok(inode)) = (fields[7].parse::<u32>(), fields[9].parse::<u64>()) {
-                if inode != 0 {
-                    results.push((inode, uid));
-                }
+        if let (Ok(uid), Ok(inode)) = (fields[7].parse::<u32>(), fields[9].parse::<u64>()) {
+            if inode != 0 {
+                results.push((inode, uid));
             }
         }
     }
@@ -426,8 +457,10 @@ fn parse_proc_endpoint(text: &str) -> Option<(std::net::IpAddr, u16)> {
             let mut octets = [0; 16];
             for (chunk, output) in address
                 .as_bytes()
-                .chunks_exact(8)
-                .zip(octets.chunks_exact_mut(4))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(octets.as_chunks_mut::<4>().0)
             {
                 let chunk = std::str::from_utf8(chunk).ok()?;
                 output.copy_from_slice(&u32::from_str_radix(chunk, 16).ok()?.to_le_bytes());

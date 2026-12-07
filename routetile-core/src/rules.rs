@@ -23,31 +23,6 @@ impl RuleEngine {
         Self { config }
     }
 
-    /// 配置里是否有需要域名的规则。
-    ///
-    /// 没有就不必嗅探 TLS SNI / HTTP Host，省掉那点延迟。
-    pub fn uses_domain_rules(&self) -> bool {
-        self.config.rules.iter().any(|rule| {
-            rule.matches.iter().any(|pattern| {
-                matches!(
-                    pattern,
-                    MatchPattern::Domain(_)
-                        | MatchPattern::DomainSuffix(_)
-                        | MatchPattern::DomainKeyword(_)
-                )
-            })
-        })
-    }
-
-    /// 配置里是否有进程/程序规则。没有就不必去查连接的归属进程。
-    pub fn uses_process_rules(&self) -> bool {
-        self.config.rules.iter().any(|rule| {
-            rule.matches
-                .iter()
-                .any(|pattern| matches!(pattern, MatchPattern::Process(_)))
-        })
-    }
-
     /// 匹配连接信息，返回应该执行的动作
     pub fn match_connection(&self, conn: &ConnectionInfo) -> RuleMatch {
         // 按顺序遍历规则

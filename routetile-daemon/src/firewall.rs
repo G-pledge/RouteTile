@@ -42,7 +42,7 @@ impl RedirectGuard {
         let script = build_script(cgroup, relay_port, bypass, scope)?;
 
         // 先清掉上一次可能残留的防火墙表和策略路由，保证可重复执行
-        let _ = run_nft("delete table inet routetile");
+        let _ = run_nft(&format!("delete table inet {}", TABLE));
         remove_policy_routing();
 
         install_policy_routing()?;
@@ -77,7 +77,7 @@ impl RedirectGuard {
         if !self.installed {
             return;
         }
-        if let Err(e) = run_nft("delete table inet routetile") {
+        if let Err(e) = run_nft(&format!("delete table inet {}", TABLE)) {
             warn!("清除 nftables 规则失败: {:#}", e);
         }
         remove_policy_routing();
@@ -105,7 +105,7 @@ pub(crate) fn build_script(
     };
 
     let mut s = String::new();
-    s.push_str("table inet routetile {\n");
+    s.push_str(&format!("table inet {} {{\n", TABLE));
 
     // === 1. TCP 出站重定向 ===
     s.push_str("  chain out {\n");
@@ -118,21 +118,7 @@ pub(crate) fn build_script(
     s.push_str("    ip6 daddr { ::1, fe80::/10 } return\n");
     // root 进程放行：守护进程以 root 运行，这条是第二道保险
     s.push_str("    meta skuid 0 return\n");
-    // 上游代理地址放行
-    for addr in bypass {
-        match addr {
-            SocketAddr::V4(v4) => s.push_str(&format!(
-                "    ip daddr {} tcp dport {} return\n",
-                v4.ip(),
-                v4.port()
-            )),
-            SocketAddr::V6(v6) => s.push_str(&format!(
-                "    ip6 daddr {} tcp dport {} return\n",
-                v6.ip(),
-                v6.port()
-            )),
-        }
-    }
+    append_bypass_rules(&mut s, bypass, "tcp");
     // 目标范围的 TCP 全部引到中继。
     // `redirect to :端口` 必须紧跟在传输协议匹配之后。
     s.push_str(&format!(
@@ -151,20 +137,7 @@ pub(crate) fn build_script(
     s.push_str("    ip daddr { 224.0.0.0/4, 255.255.255.255 } return\n");
     s.push_str("    ip6 daddr ff00::/8 return\n");
     s.push_str("    meta skuid 0 return\n");
-    for addr in bypass {
-        match addr {
-            SocketAddr::V4(v4) => s.push_str(&format!(
-                "    ip daddr {} udp dport {} return\n",
-                v4.ip(),
-                v4.port()
-            )),
-            SocketAddr::V6(v6) => s.push_str(&format!(
-                "    ip6 daddr {} udp dport {} return\n",
-                v6.ip(),
-                v6.port()
-            )),
-        }
-    }
+    append_bypass_rules(&mut s, bypass, "udp");
     s.push_str(&format!(
         "    meta l4proto udp {}meta mark set {:#x}\n",
         match_expr, TPROXY_MARK
@@ -186,6 +159,26 @@ pub(crate) fn build_script(
 
     s.push_str("}\n");
     Ok(s)
+}
+
+/// 放行上游代理地址，避免代理自身流量回环。
+fn append_bypass_rules(s: &mut String, bypass: &[SocketAddr], proto: &str) {
+    for addr in bypass {
+        match addr {
+            SocketAddr::V4(v4) => s.push_str(&format!(
+                "    ip daddr {} {} dport {} return\n",
+                v4.ip(),
+                proto,
+                v4.port()
+            )),
+            SocketAddr::V6(v6) => s.push_str(&format!(
+                "    ip6 daddr {} {} dport {} return\n",
+                v6.ip(),
+                proto,
+                v6.port()
+            )),
+        }
+    }
 }
 
 /// 安装 UDP TPROXY 所需的策略路由（把带 TPROXY_MARK 的包路由到 lo）。
@@ -298,7 +291,6 @@ fn run_nft(args: &str) -> Result<()> {
         anyhow::bail!("nft {} 失败: {}", args, stderr.trim());
     }
 
-    let _ = TABLE;
     Ok(())
 }
 

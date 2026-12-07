@@ -44,7 +44,6 @@ fn color_rgba(ch: u8) -> [u8; 4] {
     match ch {
         b'k' => [0x0c, 0x0b, 0x16, 0xff],
         b'b' => [0x16, 0x14, 0x28, 0xff],
-        b'd' => [0x0e, 0x0c, 0x1d, 0xff],
         b'p' => [0x5a, 0x49, 0x9e, 0xff],
         b'l' => [0x85, 0x71, 0xd9, 0xff],
         b'g' => [0xff, 0xd7, 0x5e, 0xff],
@@ -83,7 +82,7 @@ pub fn render_rgba(scale: usize, badge: TrayBadge) -> (u32, u32, Vec<u8>) {
 pub fn render_argb32(scale: usize, badge: TrayBadge) -> (i32, i32, Vec<u8>) {
     let (w, h, rgba) = render_rgba(scale, badge);
     let mut argb = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         argb.push(px[3]); // A
         argb.push(px[0]); // R
         argb.push(px[1]); // G

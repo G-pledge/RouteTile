@@ -100,9 +100,6 @@ pub enum ButtonKind {
     TabInactive,
     /// 危险操作（红色描边）
     Danger,
-    /// 纯文字按钮样式
-    #[allow(dead_code)]
-    Ghost,
 }
 
 /// 容器种类。
@@ -127,13 +124,6 @@ pub enum PanelKind {
     Backdrop,
 }
 
-/// 下拉列表的样子。目前只有一种，留着这个枚举是为了以后能区分。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PickKind {
-    #[default]
-    Default,
-}
-
 /// 文字种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextKind {
@@ -156,23 +146,18 @@ impl button::StyleSheet for Pixel {
     type Style = ButtonKind;
 
     fn active(&self, style: &Self::Style) -> button::Appearance {
-        let (bg, fg, border_color, has_border) = match style {
-            ButtonKind::Primary => (pal::PANEL_ALT, pal::GOLD, pal::GOLD, true),
-            ButtonKind::Secondary => (pal::PANEL, pal::TEXT, pal::BORDER, true),
-            ButtonKind::TabActive => (pal::GOLD, pal::INSET, pal::GOLD, true),
-            ButtonKind::TabInactive => (pal::PANEL_ALT, pal::MUTED, pal::BORDER_DIM, true),
-            ButtonKind::Danger => (pal::PANEL_ALT, pal::RED, pal::RED, true),
-            ButtonKind::Ghost => (pal::PANEL, pal::CYAN, pal::PANEL, false),
+        let (bg, fg, border_color) = match style {
+            ButtonKind::Primary => (pal::PANEL_ALT, pal::GOLD, pal::GOLD),
+            ButtonKind::Secondary => (pal::PANEL, pal::TEXT, pal::BORDER),
+            ButtonKind::TabActive => (pal::GOLD, pal::INSET, pal::GOLD),
+            ButtonKind::TabInactive => (pal::PANEL_ALT, pal::MUTED, pal::BORDER_DIM),
+            ButtonKind::Danger => (pal::PANEL_ALT, pal::RED, pal::RED),
         };
 
         button::Appearance {
             background: Some(Background::Color(bg)),
             text_color: fg,
-            border: if has_border {
-                self.border(border_color)
-            } else {
-                self.no_border()
-            },
+            border: self.border(border_color),
             shadow_offset: Vector::new(0.0, 0.0),
             shadow: Shadow::default(),
         }
@@ -185,7 +170,6 @@ impl button::StyleSheet for Pixel {
             ButtonKind::TabActive => (pal::GOLD, pal::INSET, pal::GOLD),
             ButtonKind::TabInactive => (pal::BORDER_DIM, pal::TEXT, pal::BORDER),
             ButtonKind::Danger => (pal::RED, pal::INSET, pal::GOLD),
-            ButtonKind::Ghost => (pal::PANEL_ALT, pal::GOLD, pal::PANEL),
         };
 
         button::Appearance {
@@ -197,7 +181,7 @@ impl button::StyleSheet for Pixel {
         }
     }
 
-    fn pressed(&self, style: &Self::Style) -> button::Appearance {
+    fn pressed(&self, _style: &Self::Style) -> button::Appearance {
         button::Appearance {
             background: Some(Background::Color(pal::INSET)),
             text_color: pal::GOLD,
@@ -205,7 +189,6 @@ impl button::StyleSheet for Pixel {
             // 内容下沉 2 个设备像素，模拟按键被压下去
             shadow_offset: Vector::new(0.0, self.dev(2.0)),
             shadow: Shadow::default(),
-            ..self.active(style)
         }
     }
 
@@ -396,9 +379,9 @@ impl rule::StyleSheet for Pixel {
 }
 
 impl pick_list::StyleSheet for Pixel {
-    type Style = PickKind;
+    type Style = ();
 
-    fn active(&self, _style: &Self::Style) -> pick_list::Appearance {
+    fn active(&self, _style: &()) -> pick_list::Appearance {
         pick_list::Appearance {
             text_color: pal::TEXT,
             placeholder_color: pal::MUTED,
@@ -408,7 +391,7 @@ impl pick_list::StyleSheet for Pixel {
         }
     }
 
-    fn hovered(&self, _style: &Self::Style) -> pick_list::Appearance {
+    fn hovered(&self, _style: &()) -> pick_list::Appearance {
         pick_list::Appearance {
             text_color: pal::TEXT,
             placeholder_color: pal::MUTED,
@@ -420,9 +403,9 @@ impl pick_list::StyleSheet for Pixel {
 }
 
 impl menu::StyleSheet for Pixel {
-    type Style = PickKind;
+    type Style = ();
 
-    fn appearance(&self, _style: &Self::Style) -> menu::Appearance {
+    fn appearance(&self, _style: &()) -> menu::Appearance {
         menu::Appearance {
             text_color: pal::TEXT,
             background: Background::Color(pal::PANEL),

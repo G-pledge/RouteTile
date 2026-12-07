@@ -1,47 +1,12 @@
 use crate::stats::{Recent, SharedStats};
 use anyhow::Result;
-use routetile_core::{Config, ConnectionInfo, ConnectionRecord, RuleEngine};
-use serde::{Deserialize, Serialize};
+use routetile_core::{Config, IpcMessage, RuleEngine};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Notify;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
-
-/// IPC 消息类型
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum IpcMessage {
-    /// 查询守护进程状态
-    StatusRequest,
-    /// 状态响应
-    StatusResponse {
-        running: bool,
-        /// 内核钩子观测到的连接数
-        observed: u64,
-        processed: u64,
-        proxied: u64,
-        direct: u64,
-        rejected: u64,
-        /// 正在接管的 cgroup 路径（界面要显示、要往里加进程）
-        cgroup: String,
-    },
-    /// 查询最近的连接记录
-    ConnectionsRequest,
-    /// 清空最近的连接记录
-    ClearConnections,
-    /// 最近连接记录的响应
-    ConnectionsResponse { conns: Vec<ConnectionRecord> },
-    /// 连接事件通知
-    ConnectionEvent { conn: ConnectionInfo },
-    /// 重新加载配置
-    ReloadConfig,
-    /// 请求守护进程退出（图形界面的「停止服务」）
-    Shutdown,
-    /// 响应（通用）
-    Response { success: bool, message: String },
-}
 
 pub struct IpcServer {
     listener: UnixListener,

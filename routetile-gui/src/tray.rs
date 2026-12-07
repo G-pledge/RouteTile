@@ -11,7 +11,7 @@ use ksni::TrayMethods;
 use routetile_core::Config;
 use std::io::Write;
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -327,18 +327,7 @@ async fn run_tray_host_async(start_minimized: bool) -> Result<(), String> {
     // 启动立刻同步一次守护进程状态
     if let Ok(st) = query_daemon_status().await {
         last_status = st;
-        let running = last_status.running;
-        let processed = last_status.processed;
-        let proxied = last_status.proxied;
-        let w_open = last_window_open;
-        let _ = handle
-            .update(move |t| {
-                t.running = running;
-                t.processed = processed;
-                t.proxied = proxied;
-                t.window_open = w_open;
-            })
-            .await;
+        sync_tray(&handle, &last_status, last_window_open).await;
     }
 
     loop {
@@ -370,12 +359,7 @@ async fn run_tray_host_async(start_minimized: bool) -> Result<(), String> {
                         }
                     }
                     TrayAction::StopDaemon => {
-                        let sock = current_daemon_socket();
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            IpcClient::new(sock).shutdown(),
-                        )
-                        .await;
+                        let _ = send_daemon_shutdown().await;
                     }
                     TrayAction::ReloadConfig => {
                         let sock = current_daemon_socket();
@@ -390,12 +374,7 @@ async fn run_tray_host_async(start_minimized: bool) -> Result<(), String> {
                         break;
                     }
                     TrayAction::StopAndQuit => {
-                        let sock = current_daemon_socket();
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            IpcClient::new(sock).shutdown(),
-                        )
-                        .await;
+                        let _ = send_daemon_shutdown().await;
                         close_window_child(&mut window_child);
                         break;
                     }
@@ -418,17 +397,7 @@ async fn run_tray_host_async(start_minimized: bool) -> Result<(), String> {
                 {
                     last_status = st;
                     last_window_open = w_open;
-                    let running = last_status.running;
-                    let processed = last_status.processed;
-                    let proxied = last_status.proxied;
-                    let _ = handle
-                        .update(move |t| {
-                            t.running = running;
-                            t.processed = processed;
-                            t.proxied = proxied;
-                            t.window_open = w_open;
-                        })
-                        .await;
+                    sync_tray(&handle, &last_status, w_open).await;
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -441,6 +410,23 @@ async fn run_tray_host_async(start_minimized: bool) -> Result<(), String> {
     handle.shutdown().await;
     let _ = std::fs::remove_file(&sock_path);
     Ok(())
+}
+
+async fn sync_tray(handle: &ksni::Handle<RouteTileTray>, st: &Status, window_open: bool) {
+    let (running, processed, proxied) = (st.running, st.processed, st.proxied);
+    let _ = handle
+        .update(move |t| {
+            t.running = running;
+            t.processed = processed;
+            t.proxied = proxied;
+            t.window_open = window_open;
+        })
+        .await;
+}
+
+async fn send_daemon_shutdown() {
+    let sock = current_daemon_socket();
+    let _ = tokio::time::timeout(Duration::from_secs(2), IpcClient::new(sock).shutdown()).await;
 }
 
 fn current_daemon_socket() -> String {
@@ -491,12 +477,6 @@ fn close_window_child(child: &mut Option<Child>) {
         let _ = c.kill();
         let _ = c.wait();
     }
-}
-
-/// 供单测检查托盘图标路径拼装是否合理。
-#[allow(dead_code)]
-fn _is_sock_file(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()) == Some("tray.sock")
 }
 
 #[cfg(test)]

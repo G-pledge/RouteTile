@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 # workspace 依赖
 tokio.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -24,6 +23,5 @@ aya = { workspace = true }
 # 字节缓冲
 bytes.workspace = true
 
-# 其他
-libc = "0.2"
-nix = { version = "0.28", features = ["user", "fs"] }
+# 系统调用
+libc.workspace = true

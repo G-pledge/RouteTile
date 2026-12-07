@@ -20,7 +20,7 @@ use routetile_core::Config;
 use std::net::SocketAddr;
 
 use ipc::{IpcClient, Status};
-use theme::{ButtonKind, PanelKind, PickKind, Pixel, TextKind};
+use theme::{ButtonKind, PanelKind, Pixel, TextKind};
 
 /// 像素字体（12px 点阵；只在 12 的整数倍字号下锐利）
 const PIXEL: Font = Font::with_name("Ark Pixel 12px Mono zh-Hans");
@@ -102,7 +102,7 @@ enum Message {
     ProxyFormName(String),
     ProxyFormHost(String),
     ProxyFormPort(String),
-    ProxyFormKindSet(ProxyKind),
+    ProxyFormKindSet(ProxyType),
     ProxyFormUser(String),
     ProxyFormPass(String),
     ProxyFormSubmit,
@@ -153,36 +153,6 @@ enum ConnFilter {
     Failed,
 }
 
-/// 代理类型（表单里用，点一下切换）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProxyKind {
-    Http,
-    Socks5,
-}
-
-impl ProxyKind {
-    fn label(self) -> &'static str {
-        match self {
-            ProxyKind::Http => "Http",
-            ProxyKind::Socks5 => "Socks5",
-        }
-    }
-
-    fn to_type(self) -> ProxyType {
-        match self {
-            ProxyKind::Http => ProxyType::Http,
-            ProxyKind::Socks5 => ProxyType::Socks5,
-        }
-    }
-
-    fn from_type(proxy_type: ProxyType) -> Self {
-        match proxy_type {
-            ProxyType::Http => ProxyKind::Http,
-            ProxyType::Socks5 => ProxyKind::Socks5,
-        }
-    }
-}
-
 /// 新增/编辑代理服务器的表单。
 #[derive(Debug, Clone)]
 struct ProxyForm {
@@ -193,7 +163,7 @@ struct ProxyForm {
     host: String,
     /// 端口
     port: String,
-    kind: ProxyKind,
+    kind: ProxyType,
     user: String,
     pass: String,
     error: Option<String>,
@@ -206,7 +176,7 @@ impl ProxyForm {
             name: String::new(),
             host: String::new(),
             port: String::new(),
-            kind: ProxyKind::Http,
+            kind: ProxyType::Http,
             user: String::new(),
             pass: String::new(),
             error: None,
@@ -219,7 +189,7 @@ impl ProxyForm {
             name: proxy.name.clone(),
             host: proxy.addr.ip().to_string(),
             port: proxy.addr.port().to_string(),
-            kind: ProxyKind::from_type(proxy.proxy_type),
+            kind: proxy.proxy_type,
             user: proxy.auth.as_ref().map(|a| a.username.clone()).unwrap_or_default(),
             pass: proxy.auth.as_ref().map(|a| a.password.clone()).unwrap_or_default(),
             error: None,
@@ -270,7 +240,7 @@ impl ProxyForm {
         Ok(NamedProxy {
             name: name.to_string(),
             addr,
-            proxy_type: self.kind.to_type(),
+            proxy_type: self.kind,
             auth,
         })
     }
@@ -322,14 +292,9 @@ fn current_action_choice(config: &Config) -> Option<ActionChoice> {
         ProxyAction::Direct => Some(ActionChoice::Direct),
         ProxyAction::Reject => Some(ActionChoice::Reject),
         ProxyAction::Proxy(_) => selected_proxy_index(&config.default_action, &config.proxies)
-            .and_then(|index| config.proxies.get(index))
-            .map(|proxy| ActionChoice::Proxy {
-                index: config
-                    .proxies
-                    .iter()
-                    .position(|p| p.name == proxy.name)
-                    .unwrap_or(0),
-                name: proxy.name.clone(),
+            .map(|index| ActionChoice::Proxy {
+                index,
+                name: config.proxies[index].name.clone(),
             }),
     }
 }
@@ -760,7 +725,7 @@ impl Application for App {
                 self.start_log_offset = Some(current_daemon_log_len());
 
                 return Command::perform(
-                    start_daemon(config_path),
+                    async move { start_daemon_process(config_path) },
                     move |result| match result {
                         Ok(()) => Message::StartFinished(Ok(())),
                         Err(e) => Message::StartFinished(Err(format!("{}|{}", e, manual))),
@@ -957,7 +922,7 @@ impl Application for App {
 
             // ---------- 规则增删改 ----------
             Message::RuleNew => {
-                if self.config.as_ref().map_or(true, |c| c.proxies.is_empty()) {
+                if self.config.as_ref().is_none_or(|c| c.proxies.is_empty()) {
                     self.notice = Some((
                         "先在「代理」页加一个代理服务器，规则才有得选".to_string(),
                         TextKind::Gold,
@@ -1249,12 +1214,7 @@ impl Application for App {
                         self.status = Status::default();
                     }
                 }
-                return Command::perform(
-                    async {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                    },
-                    |_| Message::Tick,
-                );
+                return delay_tick();
             }
             Message::Tick => {
                 if self.rule_form.is_some() {
@@ -1267,86 +1227,8 @@ impl Application for App {
                     self.cgroup_procs.clear();
                 }
 
-                // 自测用：ROUTETILE_AUTOSUBMIT_MS=2000 时自动点一次表单上的「保存并生效」
-                if let Ok(ms) = std::env::var("ROUTETILE_AUTOSUBMIT_MS") {
-                    if let Ok(ms) = ms.parse::<u64>() {
-                        if !self.auto_submit_done
-                            && self.started_at.elapsed().as_millis() as u64 >= ms
-                        {
-                            let pending = if self.proxy_form.is_some() {
-                                Some(Message::ProxyFormSubmit)
-                            } else if self.rule_form.is_some() {
-                                Some(Message::RuleFormSubmit)
-                            } else {
-                                None
-                            };
-
-                            if let Some(pending) = pending {
-                                self.auto_submit_done = true;
-                                self.log("TEST", "自测：自动提交表单");
-
-                                let submit = self.update(pending);
-                                let next_tick = Command::perform(
-                                    async {
-                                        tokio::time::sleep(tokio::time::Duration::from_secs(1))
-                                            .await;
-                                    },
-                                    |_| Message::Tick,
-                                );
-                                return Command::batch(vec![submit, next_tick]);
-                            }
-                        }
-                    }
-                }
-
-                // 自测用：ROUTETILE_AUTOSTART_MS=2000 时自动点一次「启动服务」，
-                // 用来验证提权启动这条链路（会真的弹系统密码框）。
-                if let Ok(ms) = std::env::var("ROUTETILE_AUTOSTART_MS") {
-                    if let Ok(ms) = ms.parse::<u64>() {
-                        if !self.status.running
-                            && self.start_pending.is_none()
-                            && !self.auto_start_done
-                            && self.started_at.elapsed().as_millis() as u64 >= ms
-                        {
-                            self.auto_start_done = true;
-                            self.log("TEST", "自测：模拟点击「启动服务」");
-
-                            let start = self.update(Message::StartDaemon);
-                            let next_tick = Command::perform(
-                                async {
-                                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                                },
-                                |_| Message::Tick,
-                            );
-                            return Command::batch(vec![start, next_tick]);
-                        }
-                    }
-                }
-
-                // 自测用：ROUTETILE_AUTOSTOP_MS=3000 时自动点一次「停止服务」，
-                // 这样无人值守也能验证停止链路是否真的通到守护进程。
-                if let Ok(ms) = std::env::var("ROUTETILE_AUTOSTOP_MS") {
-                    if let Ok(ms) = ms.parse::<u64>() {
-                        if self.status.running
-                            && !self.stop_pending
-                            && self.started_at.elapsed().as_millis() as u64 >= ms
-                            && !self.auto_stop_done
-                        {
-                            self.auto_stop_done = true;
-                            self.log("TEST", "自测：模拟点击「停止服务」");
-
-                            // 注意：不能在这里直接 return，否则会丢掉下一秒的轮询，
-                            // 界面就会卡在旧状态上不动。
-                            let stop = self.update(Message::StopDaemon);
-                            let next_tick = Command::perform(
-                                async {
-                                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                                },
-                                |_| Message::Tick,
-                            );
-                            return Command::batch(vec![stop, next_tick]);
-                        }
-                    }
+                if let Some(cmd) = self.maybe_run_auto_action() {
+                    return cmd;
                 }
 
                 let client = self.ipc.clone();
@@ -1570,6 +1452,49 @@ impl Application for App {
 }
 
 impl App {
+    /// 自测用的环境变量自动触发（提交表单 / 启动服务 / 停止服务）。
+    fn maybe_run_auto_action(&mut self) -> Option<Command<Message>> {
+        let elapsed = self.started_at.elapsed().as_millis() as u64;
+        let ready = |var: &str| {
+            std::env::var(var)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|ms| elapsed >= ms)
+        };
+
+        let (msg, note) = if !self.auto_submit_done && ready("ROUTETILE_AUTOSUBMIT_MS") {
+            let pending = if self.proxy_form.is_some() {
+                Some(Message::ProxyFormSubmit)
+            } else if self.rule_form.is_some() {
+                Some(Message::RuleFormSubmit)
+            } else {
+                None
+            }?;
+            self.auto_submit_done = true;
+            (pending, "自测：自动提交表单")
+        } else if !self.auto_start_done
+            && !self.status.running
+            && self.start_pending.is_none()
+            && ready("ROUTETILE_AUTOSTART_MS")
+        {
+            self.auto_start_done = true;
+            (Message::StartDaemon, "自测：模拟点击「启动服务」")
+        } else if !self.auto_stop_done
+            && self.status.running
+            && !self.stop_pending
+            && ready("ROUTETILE_AUTOSTOP_MS")
+        {
+            self.auto_stop_done = true;
+            (Message::StopDaemon, "自测：模拟点击「停止服务」")
+        } else {
+            return None;
+        };
+
+        self.log("TEST", note);
+        let action = self.update(msg);
+        Some(Command::batch(vec![action, delay_tick()]))
+    }
+
     /// 守护进程正在接管的 cgroup 路径。
     fn cgroup_path(&self) -> String {
         if self.status.cgroup.is_empty() {
@@ -1648,74 +1573,35 @@ impl App {
         let rule_count = self.config.as_ref().map_or(0, |c| c.rules.len());
 
 
+        let mut blocks = vec![
+            self.stat_block(
+                "守护进程",
+                if running { "运行中" } else { "已停止" },
+                if running { TextKind::Green } else { TextKind::Red },
+            ),
+            self.stat_block("已处理", &self.status.processed.to_string(), TextKind::Gold),
+            self.stat_block("命中代理", &self.status.proxied.to_string(), TextKind::Cyan),
+            self.stat_block("直连", &self.status.direct.to_string(), TextKind::Green),
+            self.stat_block(
+                "拒绝",
+                &self.status.rejected.to_string(),
+                if self.status.rejected > 0 { TextKind::Red } else { TextKind::Muted },
+            ),
+            self.stat_block("规则数", &rule_count.to_string(), TextKind::Muted),
+            self.stat_block("代理数", &proxy_count.to_string(), TextKind::Muted),
+        ];
+
+        let gap_x = p(8.0);
         let stats_section: El = if self.win_width >= 1160.0 {
-            row![
-                self.stat_block(
-                    "守护进程",
-                    if running { "运行中" } else { "已停止" },
-                    if running { TextKind::Green } else { TextKind::Red },
-                ),
-                Space::with_width(Length::Fixed(p(8.0))),
-                self.stat_block(
-                    "已处理",
-                    &self.status.processed.to_string(),
-                    TextKind::Gold,
-                ),
-                Space::with_width(Length::Fixed(p(8.0))),
-                self.stat_block(
-                    "命中代理",
-                    &self.status.proxied.to_string(),
-                    TextKind::Cyan,
-                ),
-                Space::with_width(Length::Fixed(p(8.0))),
-                self.stat_block("直连", &self.status.direct.to_string(), TextKind::Green),
-                Space::with_width(Length::Fixed(p(8.0))),
-                self.stat_block(
-                    "拒绝",
-                    &self.status.rejected.to_string(),
-                    if self.status.rejected > 0 { TextKind::Red } else { TextKind::Muted },
-                ),
-                Space::with_width(Length::Fixed(p(8.0))),
-                self.stat_block("规则数", &rule_count.to_string(), TextKind::Muted),
-                Space::with_width(Length::Fixed(p(8.0))),
-                self.stat_block("代理数", &proxy_count.to_string(), TextKind::Muted),
-            ]
-            .into()
+            iced::widget::Row::with_children(blocks)
+                .spacing(gap_x)
+                .into()
         } else {
+            let second_row = blocks.split_off(4);
             column![
-                row![
-                    self.stat_block(
-                        "守护进程",
-                        if running { "运行中" } else { "已停止" },
-                        if running { TextKind::Green } else { TextKind::Red },
-                    ),
-                    Space::with_width(Length::Fixed(p(8.0))),
-                    self.stat_block(
-                        "已处理",
-                        &self.status.processed.to_string(),
-                        TextKind::Gold,
-                    ),
-                    Space::with_width(Length::Fixed(p(8.0))),
-                    self.stat_block(
-                        "命中代理",
-                        &self.status.proxied.to_string(),
-                        TextKind::Cyan,
-                    ),
-                    Space::with_width(Length::Fixed(p(8.0))),
-                    self.stat_block("直连", &self.status.direct.to_string(), TextKind::Green),
-                ],
-                Space::with_height(Length::Fixed(p(8.0))),
-                row![
-                    self.stat_block(
-                        "拒绝",
-                        &self.status.rejected.to_string(),
-                        if self.status.rejected > 0 { TextKind::Red } else { TextKind::Muted },
-                    ),
-                    Space::with_width(Length::Fixed(p(8.0))),
-                    self.stat_block("规则数", &rule_count.to_string(), TextKind::Muted),
-                    Space::with_width(Length::Fixed(p(8.0))),
-                    self.stat_block("代理数", &proxy_count.to_string(), TextKind::Muted),
-                ],
+                iced::widget::Row::with_children(blocks).spacing(gap_x),
+                Space::with_height(Length::Fixed(gap_x)),
+                iced::widget::Row::with_children(second_row).spacing(gap_x),
             ]
             .into()
         };
@@ -1907,30 +1793,24 @@ impl App {
         // 尾部留出纵向滚动条余量，防止最右侧状态列被滚动条压住
         let right_pad = p(18.0);
 
+        let cell = |label: String, style: TextKind, width: f32| -> El<'static> {
+            container(text(label).size(size).style(style))
+                .width(Length::Fixed(width))
+                .into()
+        };
+
         // 表头与数据行放进同一个双向滚动容器，左右滑动时列头与内容严格对齐
         let header = row![
-            container(text("时间").size(size).style(TextKind::Muted))
-                .width(Length::Fixed(time_col)),
-            Space::with_width(Length::Fixed(gap)),
-            container(text("协议").size(size).style(TextKind::Muted))
-                .width(Length::Fixed(proto_col)),
-            Space::with_width(Length::Fixed(gap)),
-            container(text("目标").size(size).style(TextKind::Muted))
-                .width(Length::Fixed(target_col)),
-            Space::with_width(Length::Fixed(gap)),
-            container(text("程序").size(size).style(TextKind::Muted))
-                .width(Length::Fixed(process_col)),
-            Space::with_width(Length::Fixed(gap)),
-            container(text("命中规则").size(size).style(TextKind::Muted))
-                .width(Length::Fixed(rule_col)),
-            Space::with_width(Length::Fixed(gap)),
-            container(text("动作").size(size).style(TextKind::Muted))
-                .width(Length::Fixed(action_col)),
-            Space::with_width(Length::Fixed(gap)),
-            container(text("状态").size(size).style(TextKind::Muted))
-                .width(Length::Fixed(status_col)),
+            cell("时间".into(), TextKind::Muted, time_col),
+            cell("协议".into(), TextKind::Muted, proto_col),
+            cell("目标".into(), TextKind::Muted, target_col),
+            cell("程序".into(), TextKind::Muted, process_col),
+            cell("命中规则".into(), TextKind::Muted, rule_col),
+            cell("动作".into(), TextKind::Muted, action_col),
+            cell("状态".into(), TextKind::Muted, status_col),
             Space::with_width(Length::Fixed(right_pad)),
         ]
+        .spacing(gap)
         .align_items(iced::Alignment::Center);
 
         let mut rows = column![];
@@ -2021,31 +1901,16 @@ impl App {
 
                 rows = rows.push(
                     row![
-                        container(text(time).size(size).style(TextKind::Muted))
-                            .width(Length::Fixed(time_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        container(text(proto_label).size(size).style(proto_kind))
-                            .width(Length::Fixed(proto_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        container(text(target).size(size).style(TextKind::Gold))
-                            .width(Length::Fixed(target_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        container(text(process).size(size).style(TextKind::Muted))
-                            .width(Length::Fixed(process_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        container(text(rule).size(size).style(TextKind::Muted))
-                            .width(Length::Fixed(rule_col)),
-                        Space::with_width(Length::Fixed(gap)),
-                        container(
-                            text(short_action(&record.action).to_string())
-                                .size(size)
-                                .style(kind)
-                        )
-                        .width(Length::Fixed(action_col)),
-                        Space::with_width(Length::Fixed(gap)),
+                        cell(time, TextKind::Muted, time_col),
+                        cell(proto_label.into(), proto_kind, proto_col),
+                        cell(target, TextKind::Gold, target_col),
+                        cell(process, TextKind::Muted, process_col),
+                        cell(rule, TextKind::Muted, rule_col),
+                        cell(short_action(&record.action).into(), kind, action_col),
                         status_cell,
                         Space::with_width(Length::Fixed(right_pad)),
                     ]
+                    .spacing(gap)
                     .align_items(iced::Alignment::Center),
                 );
             }
@@ -2066,30 +1931,35 @@ impl App {
             format!("连接记录表（{}/{}）", filtered.len(), self.connections.len())
         };
 
+        let search_input = text_input("筛选：程序 / 目标 / 规则", &self.conn_search)
+            .on_input(Message::ConnSearchChanged)
+            .size(size)
+            .padding([p(4.0), p(8.0)])
+            .width(Length::Fill);
+        let filters = row![
+            filter_btn("全部", ConnFilter::All),
+            filter_btn("TCP", ConnFilter::Tcp),
+            filter_btn("UDP", ConnFilter::Udp),
+            filter_btn("仅失败", ConnFilter::Failed),
+        ]
+        .spacing(p(4.0))
+        .align_items(iced::Alignment::Center);
+        let clear_btn = pixel_button(
+            "清空",
+            ButtonKind::Danger,
+            (!self.connections.is_empty()).then_some(Message::ClearConnections),
+            size,
+        );
+
         let toolbar: El = if self.win_width >= 1180.0 {
             row![
                 text(title).size(size).style(TextKind::Muted),
                 Space::with_width(Length::Fixed(p(10.0))),
-                text_input("筛选：程序 / 目标 / 规则", &self.conn_search)
-                    .on_input(Message::ConnSearchChanged)
-                    .size(size)
-                    .padding([p(4.0), p(8.0)])
-                    .width(Length::Fill),
+                search_input,
                 Space::with_width(Length::Fixed(p(8.0))),
-                filter_btn("全部", ConnFilter::All),
-                Space::with_width(Length::Fixed(p(4.0))),
-                filter_btn("TCP", ConnFilter::Tcp),
-                Space::with_width(Length::Fixed(p(4.0))),
-                filter_btn("UDP", ConnFilter::Udp),
-                Space::with_width(Length::Fixed(p(4.0))),
-                filter_btn("仅失败", ConnFilter::Failed),
+                filters,
                 Space::with_width(Length::Fixed(p(8.0))),
-                pixel_button(
-                    "清空",
-                    ButtonKind::Danger,
-                    (!self.connections.is_empty()).then_some(Message::ClearConnections),
-                    size,
-                ),
+                clear_btn,
             ]
             .align_items(iced::Alignment::Center)
             .into()
@@ -2098,31 +1968,12 @@ impl App {
                 row![
                     text(title).size(size).style(TextKind::Muted),
                     Space::with_width(Length::Fixed(p(10.0))),
-                    text_input("筛选：程序 / 目标 / 规则", &self.conn_search)
-                        .on_input(Message::ConnSearchChanged)
-                        .size(size)
-                        .padding([p(4.0), p(8.0)])
-                        .width(Length::Fill),
+                    search_input,
                 ]
                 .align_items(iced::Alignment::Center),
                 Space::with_height(Length::Fixed(p(6.0))),
-                row![
-                    filter_btn("全部", ConnFilter::All),
-                    Space::with_width(Length::Fixed(p(4.0))),
-                    filter_btn("TCP", ConnFilter::Tcp),
-                    Space::with_width(Length::Fixed(p(4.0))),
-                    filter_btn("UDP", ConnFilter::Udp),
-                    Space::with_width(Length::Fixed(p(4.0))),
-                    filter_btn("仅失败", ConnFilter::Failed),
-                    Space::with_width(Length::Fill),
-                    pixel_button(
-                        "清空",
-                        ButtonKind::Danger,
-                        (!self.connections.is_empty()).then_some(Message::ClearConnections),
-                        size,
-                    ),
-                ]
-                .align_items(iced::Alignment::Center),
+                row![filters, Space::with_width(Length::Fill), clear_btn]
+                    .align_items(iced::Alignment::Center),
             ]
             .into()
         };
@@ -2393,8 +2244,7 @@ impl App {
                     )
                     .text_size(size)
                     .padding([size * 0.25, size * 0.5])
-                    .width(Length::Fixed(self.dev(320.0)))
-                    .style(PickKind::Default),
+                    .width(Length::Fixed(self.dev(320.0))),
                 ]
                 .align_items(iced::Alignment::Center),
             )
@@ -2532,14 +2382,14 @@ fn proxy_form_view(form: &ProxyForm, size: f32) -> El<'static> {
             Space::with_width(Length::Fixed(size * 0.6)),
             {
                 let mut kinds = row![].align_items(iced::Alignment::Center);
-                for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+                for kind in [ProxyType::Http, ProxyType::Socks5] {
                     let style = if form.kind == kind {
                         ButtonKind::Primary
                     } else {
                         ButtonKind::Secondary
                     };
                     kinds = kinds.push(pixel_button(
-                        kind.label(),
+                        format!("{:?}", kind),
                         style,
                         Some(Message::ProxyFormKindSet(kind)),
                         size,
@@ -2634,8 +2484,7 @@ fn rule_form_view(
                 )
                 .text_size(size)
                 .padding([size * 0.25, size * 0.5])
-                .width(Length::Fixed(size * 8.0))
-                .style(PickKind::Default),
+                .width(Length::Fixed(size * 8.0)),
                 Space::with_width(Length::Fixed(size * 0.4)),
                 text_input(row.kind.hint(), &row.value)
                     .size(size)
@@ -2731,8 +2580,7 @@ fn rule_form_view(
                 })
                 .text_size(size)
                 .padding([size * 0.25, size * 0.5])
-                .width(Length::Fixed(size * 8.0))
-                .style(PickKind::Default),
+                .width(Length::Fixed(size * 8.0)),
             );
         } else if let Some(proxy) = proxies.first() {
             // 只有一个代理，它就是唯一的去处，写成正文就行
@@ -3167,9 +3015,9 @@ fn prefilled_proxy_form() -> Option<ProxyForm> {
     }
     if let Some(kind) = parts.get(2) {
         form.kind = if kind.eq_ignore_ascii_case("socks5") {
-            ProxyKind::Socks5
+            ProxyType::Socks5
         } else {
-            ProxyKind::Http
+            ProxyType::Http
         };
     }
     form.user = parts.get(3).unwrap_or(&"").to_string();
@@ -3280,11 +3128,8 @@ pub(crate) fn find_existing_config_path() -> Option<PathBuf> {
 }
 
 async fn load_config() -> Result<(Config, PathBuf, bool), String> {
-    let mut tried = Vec::new();
-
     for path in candidate_paths() {
         if !path.exists() {
-            tried.push(path.display().to_string());
             continue;
         }
 
@@ -3301,7 +3146,6 @@ async fn load_config() -> Result<(Config, PathBuf, bool), String> {
         }
     }
 
-    let _ = tried;
     // 一个都没找到：自己建一份空配置，别让用户先去敲命令
     let path = default_config_path();
     if let Some(dir) = path.parent() {
@@ -3544,19 +3388,24 @@ pub(crate) fn start_daemon_process(config_path: PathBuf) -> Result<(), String> {
         })
 }
 
-async fn start_daemon(config_path: PathBuf) -> Result<(), String> {
-    start_daemon_process(config_path)
+fn delay_tick() -> Command<Message> {
+    Command::perform(
+        async {
+            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        },
+        |_| Message::Tick,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn proxy(name: &str, addr: &str, kind: ProxyKind) -> NamedProxy {
+    fn proxy(name: &str, addr: &str, proxy_type: ProxyType) -> NamedProxy {
         NamedProxy {
             name: name.to_string(),
             addr: addr.parse().unwrap(),
-            proxy_type: kind.to_type(),
+            proxy_type,
             auth: None,
         }
     }
@@ -3622,7 +3471,7 @@ mod tests {
 
     #[test]
     fn 规则表单能把各种条件写对() {
-        let proxies = vec![proxy("local", "127.0.0.1:7897", ProxyKind::Http)];
+        let proxies = vec![proxy("local", "127.0.0.1:7897", ProxyType::Http)];
 
         let mut form = RuleForm::blank();
         form.name = "测试".into();
@@ -3642,7 +3491,7 @@ mod tests {
 
     #[test]
     fn 规则表单会挡住坏条件() {
-        let proxies = vec![proxy("local", "127.0.0.1:7897", ProxyKind::Http)];
+        let proxies = vec![proxy("local", "127.0.0.1:7897", ProxyType::Http)];
 
         let mut form = RuleForm::blank();
 
@@ -3674,8 +3523,8 @@ mod tests {
 
     #[test]
     fn 默认动作能认出落在哪个代理上() {
-        let a = proxy("a", "127.0.0.1:7897", ProxyKind::Http);
-        let b = proxy("b", "127.0.0.1:1080", ProxyKind::Socks5);
+        let a = proxy("a", "127.0.0.1:7897", ProxyType::Http);
+        let b = proxy("b", "127.0.0.1:1080", ProxyType::Socks5);
         let list = vec![a.clone(), b.clone()];
 
         // 选了「走代理 a」，只有 0 号高亮
@@ -3690,7 +3539,7 @@ mod tests {
         assert_eq!(selected_proxy_index(&ProxyAction::Reject, &list), None);
 
         // 两个地址一样的代理：只算最靠前那个，不会两个一起亮
-        let same = proxy("same", "127.0.0.1:7897", ProxyKind::Http);
+        let same = proxy("same", "127.0.0.1:7897", ProxyType::Http);
         let dup = vec![a.clone(), same];
         assert_eq!(selected_proxy_index(&proxy_action_of(&a), &dup), Some(0));
 
@@ -3822,7 +3671,7 @@ mod tests {
 
         let mut config: Config = toml::from_str("default_action = \"Direct\"").unwrap();
         config.socket_path = "/tmp/rt.sock".into();
-        config.proxies.push(proxy("local", "127.0.0.1:7897", ProxyKind::Http));
+        config.proxies.push(proxy("local", "127.0.0.1:7897", ProxyType::Http));
         config.rules.push(Rule {
             name: Some("测试".into()),
             matches: vec![
